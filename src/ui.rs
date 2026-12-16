@@ -645,9 +645,10 @@ impl App {
                     label_info(&resp, WidgetType::Button, label);
                     if resp.clicked() {
                         match label {
-                            "Close" => win::hide_main(),
                             "Maximize" => ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized)),
-                            _ => win::minimize_main(),
+                            // Minimize hides too: a minimized window never repaints, which makes
+                            // eframe spin the CPU (see win::hide_main). Win+V brings it back.
+                            _ => win::hide_main(),
                         }
                     }
                 }

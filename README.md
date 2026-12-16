@@ -2,6 +2,13 @@
 
 A fast clipboard manager for Windows 11, written in Rust. Press **Win + V** to open it.
 
+## Installing
+
+Unzip `Rustclip-v<version>-windows-x64.zip` and double-click `install.cmd`. Rustclip installs
+for your Windows account only (no admin password), into `%LOCALAPPDATA%\Programs\Rustclip`,
+with Start menu and desktop shortcuts. To remove it: **Settings → Apps → Installed apps →
+Rustclip → Uninstall**. Uninstalling asks whether to also delete your saved history.
+
 ## Using it
 
 | Do this | To |
@@ -20,7 +27,7 @@ A fast clipboard manager for Windows 11, written in Rust. Press **Win + V** to o
 The footer shows how many items are in the current view and how much disk space they use
 (and the same for your selection). The sidebar's **Storage** line shows the total.
 
-Closing the window only hides it: Rustclip keeps recording from the system tray
+Closing the window only hides it (it also leaves the taskbar and Alt+Tab): Rustclip keeps recording from the system tray
 (right-click the tray icon → **Quit** to stop it). While Rustclip is quit nothing is recorded;
 when it starts again it saves whatever is on the clipboard at that moment.
 
@@ -47,13 +54,14 @@ Open a **new** PowerShell window in the `github` folder:
 ```powershell
 cargo run                    # build a debug version and start it (shows a console with errors)
 cargo test                   # run the tests in src/store.rs
-.\release.ps1                # test, build the fast version, copy it to ..\releases, and start it
+.\release.ps1                # test, build the fast version, zip it into ..\releases, and install it
 ```
 
 Before a new release, raise `version` in `Cargo.toml` and update `..\releases\notes.md`
 (the release title, tag and label at the top, then what changed).
 
-The desktop shortcut and "Start with Windows" run `releases\Rustclip.exe`, so `cargo run`
+The shortcuts and "Start with Windows" run the installed copy in
+`%LOCALAPPDATA%\Programs\Rustclip`, so `cargo run`
 never fights with the copy you use every day (quit it from the tray first: only one
 Rustclip runs at a time).
 
@@ -74,12 +82,13 @@ the files from the `releases` folder.
 
 ```
 Cargo.toml        the project file: name + the libraries ("crates") we use
-build.rs          runs before compiling; puts assets/rustclip.ico inside the .exe
+build.rs          runs before compiling; puts the icon and version number inside the .exe
 assets/           the app icon
 src/main.rs       starting point: loads data, starts background threads, opens the window
 src/store.rs      the history and settings, saved as JSON (+ tests)
 src/win.rs        everything that talks to Windows: clipboard, Win+V, tray icon, startup
 src/ui.rs         the window you see, drawn with egui
+installer/        install.cmd / install.ps1 / uninstall.ps1 (per-user install, Installed apps entry)
 ```
 
 ### The big ideas, in the order things happen
@@ -92,12 +101,15 @@ src/ui.rs         the window you see, drawn with egui
    Big images are written to PNG files *outside* the lock, so the UI never freezes.
 3. **Keyboard thread** (`win::spawn_hook`): Windows reserves Win+V for its own panel, so the
    normal hotkey API can't have it. Instead we install a *low-level keyboard hook* that sees
-   every key press first and swallows the shortcut. Windows only lets an app jump in front
-   of other windows if it got the last input, so the hook then "presses" an invisible F24
-   hotkey that Rustclip registered; that hotkey message is what opens the window.
+   every key press first, swallows the shortcut and tells the clipboard thread to open the
+   window. Windows only lets the app you're using hand over focus, so `show_main` briefly
+   joins that app's input queue (`AttachThreadInput`) to bring Rustclip to the front.
 4. **The window** (`ui.rs`) is redrawn only when something happens (mouse, keys, a new
    copy). egui is an "immediate mode" UI: each redraw, the code describes what the screen
-   should look like. When hidden, it uses no CPU.
+   should look like. "Hiding" the window actually *cloaks* it (invisible, click-through)
+   and turns it into a tool window, so it leaves the taskbar and Alt+Tab: a truly hidden
+   window never gets paint messages, and eframe would spin the CPU waiting for one.
+   Cloaked, it simply sits idle and uses no CPU.
 
 ### Rust concepts you'll see
 
@@ -116,11 +128,9 @@ src/ui.rs         the window you see, drawn with egui
 
 ## Known limits
 
-- Win+V isn't caught while an app running **as administrator** is focused (Windows blocks
-  low-level hooks from seeing elevated windows), so Windows' own panel opens instead.
-  A shortcut without Win (e.g. Ctrl+Shift+V) works there too, because Rustclip can register it
-  as a normal hotkey. Win+V can also work there if Windows' own Win+V is turned off: set the
-  text value `DisabledHotkeys` = `V` in
-  `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced`, then sign out and back in.
+- The shortcut isn't caught while an app running **as administrator** is in front: Windows
+  hides keys typed into elevated windows from normal apps (neither hooks nor `RegisterHotKey`
+  see them), so Windows' own panel opens instead. The fix would be a signed build with
+  `uiAccess="true"` installed under Program Files.
 - Copied *files* (in File Explorer) aren't recorded — only text and images.
 - History is one JSON file rewritten on each change; fine for thousands of items.
