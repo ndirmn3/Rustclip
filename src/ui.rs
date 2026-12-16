@@ -2,7 +2,11 @@
 //! Visual language follows the Files-app reference: light gray chrome, a white content
 //! card with a rounded top-left corner, Segoe UI text and Segoe Fluent icons.
 
+#[path = "editor.rs"]
+mod editor; // the larger preview: edit text and images
+
 use crate::store::{Content, Item, Shortcut, Store, AUTO_CLEAR_DAYS, LIMITS};
+use crate::text::{self as txt, Lang};
 use crate::win::{self, lock};
 use eframe::egui::{
     self, pos2, text::LayoutJob, vec2, Align, Align2, Color32, ColorImage, CornerRadius, FontData, FontDefinitions,
@@ -106,8 +110,11 @@ pub struct App {
     preview: Option<u64>,
     shown: Vec<usize>, // indices into store.items that pass filter + search
     shown_key: (u64, String, u8),
-    thumbs: HashMap<u64, Option<TextureHandle>>,
-    preview_tex: Option<(u64, TextureHandle)>,
+    thumbs: HashMap<u64, (u64, Option<TextureHandle>)>, // id -> (item hash, texture)
+    preview_tex: Option<(u64, TextureHandle)>,          // (item hash, texture)
+    langs: HashMap<u64, (u64, Option<Lang>)>,            // id -> (item hash, detected code language)
+    preview_path: Option<(u64, Option<String>)>,         // (item hash, Windows path in it)
+    editor: Option<editor::Editor>,
     logo: TextureHandle,
     recording: bool,
     toast: Option<(String, f64)>,
@@ -154,6 +161,9 @@ impl App {
             shown_key: (0, String::new(), 0),
             thumbs: HashMap::new(),
             preview_tex: None,
+            langs: HashMap::new(),
+            preview_path: None,
+            editor: None,
             logo,
             recording: false,
             toast: None,
@@ -195,9 +205,14 @@ impl eframe::App for App {
             self.selected.clear();
             self.cursor = None;
             self.focus_search = true; // scroll position is kept on purpose
+            if let Some(mut ed) = self.editor.take() {
+                ed.flush(&mut s);
+            }
         }
         self.refilter(&s);
-        self.keyboard(ctx, &mut s);
+        if self.editor.is_none() {
+            self.keyboard(ctx, &mut s);
+        }
 
         self.title_bar(ctx);
         egui::SidePanel::left("sidebar")
@@ -216,6 +231,13 @@ impl eframe::App for App {
                 self.history(&mut ui, &mut s);
             }
         });
+        if let Some(ed) = &mut self.editor {
+            if !ed.show(ctx, &mut s) {
+                self.editor = None;
+            } else if win::is_hidden() {
+                ed.flush(&mut s); // Rustclip was closed while editing: save now
+            }
+        }
         self.draw_toast(ctx);
     }
 }
@@ -286,11 +308,18 @@ fn text_fit(ui: &Ui, left_center: egui::Pos2, text: &str, font: FontId, color: C
     if max_w <= 4.0 {
         return 0.0;
     }
-    let mut job = LayoutJob::simple_singleline(text.to_owned(), font, color);
+    text_fit_job(ui, left_center, LayoutJob::simple_singleline(text.to_owned(), font, color), max_w)
+}
+
+/// Like text_fit, for text that already has its colors (code).
+fn text_fit_job(ui: &Ui, left_center: egui::Pos2, mut job: LayoutJob, max_w: f32) -> f32 {
+    if max_w <= 4.0 {
+        return 0.0;
+    }
     job.wrap = egui::text::TextWrapping::truncate_at_width(max_w);
     let galley = ui.fonts(|f| f.layout_job(job));
     let w = galley.size().x;
-    ui.painter().galley(pos2(left_center.x, left_center.y - galley.size().y / 2.0), galley, color);
+    ui.painter().galley(pos2(left_center.x, left_center.y - galley.size().y / 2.0), galley, TEXT);
     w
 }
 
@@ -462,6 +491,7 @@ impl App {
             let alive: HashSet<u64> = s.items.iter().map(|i| i.id).collect();
             self.selected.retain(|id| alive.contains(id));
             self.thumbs.retain(|id, _| alive.contains(id));
+            self.langs.retain(|id, _| alive.contains(id));
         }
         let q = self.search.to_lowercase();
         self.shown = s
@@ -519,8 +549,21 @@ impl App {
         self.anchor = Some(id);
     }
 
-    fn row_thumb(&mut self, ctx: &egui::Context, s: &Store, id: u64, budget: &mut u32) -> Option<egui::TextureId> {
-        if let Some(t) = self.thumbs.get(&id) {
+    /// Code language of a text clip, remembered until the clip changes.
+    fn lang_of(&mut self, it: &Item) -> Option<Lang> {
+        match self.langs.get(&it.id) {
+            Some((h, lang)) if *h == it.hash => *lang,
+            _ => {
+                let lang = it.text().filter(|_| !it.is_link()).and_then(txt::detect);
+                self.langs.insert(it.id, (it.hash, lang));
+                lang
+            }
+        }
+    }
+
+    fn row_thumb(&mut self, ctx: &egui::Context, s: &Store, id: u64, hash: u64, budget: &mut u32) -> Option<egui::TextureId> {
+        // An edited image has a new hash, so its old thumbnail is reloaded.
+        if let Some((_, t)) = self.thumbs.get(&id).filter(|(h, _)| *h == hash) {
             return t.as_ref().map(|t| t.id());
         }
         if *budget == 0 {
@@ -533,7 +576,7 @@ impl App {
         }
         let tex = load_png(&s.thumb_path(id), 64).map(|img| ctx.load_texture(format!("t{id}"), img, TextureOptions::LINEAR));
         let out = tex.as_ref().map(|t| t.id());
-        self.thumbs.insert(id, tex);
+        self.thumbs.insert(id, (hash, tex));
         out
     }
 
@@ -981,9 +1024,9 @@ impl App {
         let icon_c = pos2(rect.left() + 52.0, rect.center().y);
         let label = match &it.content {
             Content::Image { width, height } => {
-                match self.row_thumb(ui.ctx(), s, id, budget) {
+                match self.row_thumb(ui.ctx(), s, id, it.hash, budget) {
                     Some(tex) => {
-                        let size = self.thumbs[&id].as_ref().map_or(Vec2::splat(22.0), |t| t.size_vec2());
+                        let size = self.thumbs[&id].1.as_ref().map_or(Vec2::splat(22.0), |t| t.size_vec2());
                         let scale = 24.0 / size.x.max(size.y);
                         let r = Rect::from_center_size(icon_c, size * scale);
                         ui.painter().image(tex, r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
@@ -1006,7 +1049,10 @@ impl App {
             name_x += 20.0;
             name_w -= 20.0;
         }
-        text_fit(ui, pos2(name_x, rect.center().y), &label, font(14.0), TEXT, name_w);
+        match self.lang_of(it) {
+            Some(lang) => text_fit_job(ui, pos2(name_x, rect.center().y), editor::code_job(&label, Some(lang), font(14.0), &[]), name_w),
+            None => text_fit(ui, pos2(name_x, rect.center().y), &label, font(14.0), TEXT, name_w),
+        };
         if date_x < type_x {
             text_fit(ui, pos2(date_x, rect.center().y), &fmt_time(it.time), font(13.0), SUBTLE, type_x - date_x - 10.0);
         }
@@ -1056,13 +1102,41 @@ impl App {
             return;
         };
         let (kind, glyph, color) = kind_of(it);
+        let lang = self.lang_of(it);
         let mut y = area.top() + 18.0;
         icon(ui, pos2(area.left() + 10.0, y), glyph, 16.0, color);
         ui.painter().text(pos2(area.left() + 28.0, y), Align2::LEFT_CENTER, kind, semibold(15.0), TEXT);
+
+        // Buttons on the right: edit, plus open-in-browser for links / open for Windows paths.
+        if self.preview_path.as_ref().is_none_or(|(h, _)| *h != it.hash) {
+            self.preview_path = Some((it.hash, it.text().filter(|_| !it.is_link()).and_then(txt::windows_path)));
+        }
+        let path = self.preview_path.as_ref().and_then(|(_, p)| p.clone());
+        let mut bx = area.right() - 14.0;
+        let mut btn = |ui: &mut Ui, glyph: char, tip: &str| {
+            let r = Rect::from_center_size(pos2(bx, y), vec2(28.0, 28.0));
+            bx -= 32.0;
+            editor::icon_button(ui, r, glyph, tip).clicked()
+        };
+        if btn(ui, editor::edit_icon(), "Edit") {
+            self.editor = editor::Editor::open(ui.ctx(), s, it.id);
+        }
+        if it.is_link() && btn(ui, editor::I_OPEN_LINK, "Open in browser") {
+            win::open(it.text().unwrap_or("").trim());
+        }
+        if let Some(p) = &path {
+            if btn(ui, editor::I_OPEN_PATH, "Open") {
+                win::open(p);
+            }
+        }
         y += 22.0;
         let meta = match &it.content {
             Content::Image { width, height } => format!("{width} × {height}  ·  {}  ·  {}", fmt_size(it.bytes), fmt_time(it.time)),
-            Content::Text { text } => format!("{} characters  ·  {}", text.chars().count(), fmt_time(it.time)),
+            Content::Text { text } => {
+                let what = lang.map(|l| l.name()).or(path.as_ref().map(|_| "Windows path"));
+                let what = what.map_or(String::new(), |w| format!("{w}  ·  "));
+                format!("{what}{} characters  ·  {}", text.chars().count(), fmt_time(it.time))
+            }
         };
         text_fit(ui, pos2(area.left(), y), &meta, font(12.5), SUBTLE, area.width());
         y += 18.0;
@@ -1070,8 +1144,8 @@ impl App {
 
         match &it.content {
             Content::Image { .. } => {
-                if self.preview_tex.as_ref().map(|(id, _)| *id) != Some(it.id) {
-                    self.preview_tex = load_png(&s.thumb_path(it.id), 480).map(|img| (it.id, ui.ctx().load_texture("preview", img, TextureOptions::LINEAR)));
+                if self.preview_tex.as_ref().map(|(h, _)| *h) != Some(it.hash) {
+                    self.preview_tex = load_png(&s.thumb_path(it.id), 480).map(|img| (it.hash, ui.ctx().load_texture("preview", img, TextureOptions::LINEAR)));
                 }
                 if let Some((_, tex)) = &self.preview_tex {
                     let size = tex.size_vec2();
@@ -1087,7 +1161,10 @@ impl App {
                 egui::ScrollArea::vertical().id_salt(("preview", it.id)).auto_shrink([false, false]).show(&mut inner, |ui| {
                     // Cap what we lay out so a huge paste can't stall the UI.
                     let shown: String = text.chars().take(20_000).collect();
-                    ui.add(egui::Label::new(egui::RichText::new(shown).font(font(13.5)).color(TEXT)).wrap_mode(TextWrapMode::Wrap));
+                    let font_id = if lang.is_some() { FontId::monospace(12.5) } else { font(13.5) };
+                    let mut job = editor::code_job(&shown, lang, font_id, &[]);
+                    job.wrap.max_width = ui.available_width();
+                    ui.add(egui::Label::new(job).wrap_mode(TextWrapMode::Wrap));
                 });
             }
         }

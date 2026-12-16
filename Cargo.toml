@@ -1,13 +1,13 @@
 [package]
 name = "rustclip"
-version = "0.2.3"
+version = "0.4.0"
 edition = "2021"
 
 [dependencies]
 eframe = "=0.31.1"                 # window + UI (egui)
 raw-window-handle = "0.6"          # get the Win32 window handle from eframe
 arboard = "3"                      # read/write clipboard text and images
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

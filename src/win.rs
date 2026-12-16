@@ -123,6 +123,10 @@ pub fn set_run_at_login(on: bool) {
 
 // ---------------------------------------------------------------- show / hide
 
+pub fn is_hidden() -> bool {
+    CLOAKED.load(SeqCst)
+}
+
 pub fn take_just_shown() -> bool {
     JUST_SHOWN.swap(false, SeqCst)
 }
@@ -576,14 +580,32 @@ unsafe fn capture() {
 /// Storage savings: opaque images (most screenshots) drop the unused alpha channel and get a
 /// JPEG preview, which is ~10x smaller than a PNG one.
 fn save_image(rgba: Vec<u8>, w: u32, h: u32, full: &Path, thumb_base: &Path) -> Option<u64> {
-    use image::DynamicImage;
-    let rgba = image::RgbaImage::from_raw(w, h, rgba)?;
-    let opaque = rgba.pixels().all(|p| p[3] == 255);
-    let img = if opaque { DynamicImage::ImageRgb8(DynamicImage::ImageRgba8(rgba).into_rgb8()) } else { DynamicImage::ImageRgba8(rgba) };
-    write_png(&img, full)?;
+    write_image(image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(w, h, rgba)?), full, thumb_base)
+}
 
+/// Writes the full image in the format of `full`'s extension (png / jpg / webp) plus its preview.
+fn write_image(img: image::DynamicImage, full: &Path, thumb_base: &Path) -> Option<u64> {
+    use image::DynamicImage;
+    let opaque = img.as_rgba8().map_or(!img.color().has_alpha(), |r| r.pixels().all(|p| p[3] == 255));
+    let img = if opaque { DynamicImage::ImageRgb8(img.into_rgb8()) } else { img };
+    match full.extension().and_then(|e| e.to_str()) {
+        Some("jpg") => {
+            // JPEG has no transparency: put see-through parts on white instead of black.
+            let rgb = if opaque { img.to_rgb8() } else { flatten_on_white(&img) };
+            let file = BufWriter::new(File::create(full).ok()?);
+            rgb.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(file, 90)).ok()?;
+        }
+        Some("webp") => {
+            let file = BufWriter::new(File::create(full).ok()?);
+            img.write_with_encoder(image::codecs::webp::WebPEncoder::new_lossless(file)).ok()?;
+        }
+        _ => write_png(&img, full)?,
+    }
+
+    let (w, h) = (img.width(), img.height());
     let small = if w.max(h) > THUMB_MAX { img.thumbnail(THUMB_MAX, THUMB_MAX) } else { img };
     let thumb = thumb_base.with_extension(if opaque { "jpg" } else { "png" });
+    let _ = std::fs::remove_file(thumb_base.with_extension(if opaque { "png" } else { "jpg" }));
     if opaque {
         let file = BufWriter::new(File::create(&thumb).ok()?);
         small.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(file, 85)).ok()?;
@@ -592,6 +614,67 @@ fn save_image(rgba: Vec<u8>, w: u32, h: u32, full: &Path, thumb_base: &Path) -> 
     }
     let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
     Some(size(full) + size(&thumb))
+}
+
+fn flatten_on_white(img: &image::DynamicImage) -> image::RgbImage {
+    let rgba = img.to_rgba8();
+    image::RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+        let p = rgba.get_pixel(x, y);
+        let a = p[3] as u32;
+        image::Rgb([0, 1, 2].map(|c| ((p[c] as u32 * a + 255 * (255 - a)) / 255) as u8))
+    })
+}
+
+static SAVE_LOCK: Mutex<()> = Mutex::new(());
+static SAVE_GEN: AtomicU32 = AtomicU32::new(0);
+
+/// Saves an edited image (format = "png" / "jpg" / "webp") in the background, replacing the
+/// old files. Only the newest of several quick edits is written.
+pub fn save_edited(id: u64, img: image::DynamicImage, format: &'static str) {
+    let gen = SAVE_GEN.fetch_add(1, SeqCst) + 1;
+    std::thread::spawn(move || {
+        let _one_at_a_time = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(store) = STORE.get() else { return };
+        if SAVE_GEN.load(SeqCst) != gen {
+            return; // a newer edit is queued; it will save the final image
+        }
+        let (images, thumb) = {
+            let s = lock(store);
+            (s.dir.join("images"), s.thumb_path(id))
+        };
+        let full = images.join(format!("{id}.{format}"));
+        let Some(bytes) = write_image(img, &full, &thumb) else { return };
+        for ext in store::IMAGE_EXTS.iter().filter(|e| **e != format) {
+            let _ = std::fs::remove_file(images.join(format!("{id}.{ext}")));
+        }
+        // Hash what copying it back will put on the clipboard (JPEG changes pixels slightly).
+        let Ok(saved) = image::open(&full).map(|i| i.into_rgba8()) else { return };
+        let (w, h) = saved.dimensions();
+        let hash = store::hash(b'I', saved.as_raw()) ^ ((w as u64) << 32 | h as u64);
+        lock(store).set_image(id, w, h, hash, bytes);
+        repaint();
+    });
+}
+
+/// True while an edited image is still being written.
+pub fn saving() -> bool {
+    SAVE_LOCK.try_lock().is_err()
+}
+
+/// Opens a link in the default browser, a folder in File Explorer, or a file in its default app.
+/// Programs and scripts are only shown in File Explorer, never run.
+pub fn open(target: &str) {
+    const RUNNABLE: [&str; 13] = ["exe", "bat", "cmd", "com", "ps1", "vbs", "vbe", "js", "jse", "wsf", "msi", "scr", "lnk"];
+    let ext = Path::new(target).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let is_link = target.starts_with("http://") || target.starts_with("https://");
+    unsafe {
+        if !is_link && RUNNABLE.contains(&ext.as_str()) {
+            let args = wide(&format!("/select,\"{target}\""));
+            ShellExecuteW(null_mut(), wide("open").as_ptr(), wide("explorer.exe").as_ptr(), args.as_ptr(), null(), SW_SHOWNORMAL);
+        } else {
+            ShellExecuteW(null_mut(), wide("open").as_ptr(), wide(target).as_ptr(), null(), null(), SW_SHOWNORMAL);
+        }
+    }
 }
 
 fn write_png(img: &image::DynamicImage, path: &Path) -> Option<()> {
@@ -627,3 +710,4 @@ unsafe fn copy_item(id: u64) {
         LAST_WRITE.set(hash);
     }
 }
+

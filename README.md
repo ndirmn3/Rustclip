@@ -31,6 +31,28 @@ Windows may show a "Windows protected your PC" warning because the app isn't sig
 | **Esc** | clear search → clear selection → hide window |
 | Right-click a row | Copy / Select / Protect / Delete |
 | Select → **Protect** | lock important clips: Delete and Clear history skip them (🔒) |
+| ✏️ in the preview | open the editor (see below) |
+| ↗ in a link's preview | open the link in your default browser |
+| 📁 in a Windows path's preview | open the folder or file (programs and scripts are only shown in File Explorer, never run) |
+
+### Editing clips
+
+The pencil button in the preview opens a larger editor. Every change replaces the saved clip:
+typed text saves half a second after you stop, and when you close the editor or Rustclip.
+
+- **Text and links:** type to edit; **Encode to Base64** / **Decode from Base64**; **Find**
+  highlights matches (ignoring upper/lower case) and **Replace all** swaps them for the text
+  in the box under it.
+- **Images:** rotate, flip, crop (drag a box on the image, drag its sides or corners to resize it or drag inside it to move it, then **Apply crop**), resize
+  (aspect ratio locked), and convert between **PNG**, **JPEG** and **WebP**. Converting deletes
+  the old file. JPEG is smaller but loses a little quality and turns see-through parts white;
+  WebP is saved lossless. Copying the clip back always gives apps a normal image.
+
+Code is recognized and colored in the list, preview and editor: Python, Rust, JavaScript,
+HTML, CSS, JSON, C / C++, Java, C#, Go, SQL, PowerShell and shell scripts. The language is a
+guess from the text and is shown next to the character count.
+
+CSS and JavaScript inside HTML `<style>` and `<script>` blocks get their own colors too.
 
 The footer shows how many items are in the current view and how much disk space they use
 (and the same for your selection). The sidebar's **Storage** line shows the total.
@@ -43,7 +65,7 @@ when it starts again it saves whatever is on the clipboard at that moment.
 (default: Never). Protected clips are always kept.
 
 Your history lives in `%LOCALAPPDATA%\Rustclip` (`history.json`, `settings.json`, `images\`).
-Images are saved as lossless PNG; previews of opaque images are small JPEGs.
+Images are saved as lossless PNG (or JPEG / WebP if you convert them); previews of opaque images are small JPEGs.
 If Rustclip ever crashes, the reason is written to `crash.log` in that folder.
 
 ## Project folders
@@ -105,6 +127,8 @@ src/main.rs       starting point: loads data, starts background threads, opens t
 src/store.rs      the history and settings, saved as JSON (+ tests)
 src/win.rs        everything that talks to Windows: clipboard, Win+V, tray icon, startup
 src/ui.rs         the window you see, drawn with egui
+src/editor.rs     the larger preview: text and image editing (a part of ui.rs)
+src/text.rs       code language detection + colors, Base64, find/replace, Windows paths (+ tests)
 installer/        install.cmd / install.ps1 / uninstall.ps1 (per-user install, Installed apps entry)
 ```
 

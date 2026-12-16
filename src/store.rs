@@ -130,8 +130,30 @@ impl Store {
         Store { dir, items, settings, version: 1, next_id, full_warned: false }
     }
 
+    /// The full image: PNG unless it was converted to JPEG or WebP in the editor.
     pub fn image_path(&self, id: u64) -> PathBuf {
-        self.dir.join("images").join(format!("{id}.png"))
+        let images = self.dir.join("images");
+        IMAGE_EXTS.iter().map(|ext| images.join(format!("{id}.{ext}"))).find(|p| p.exists()).unwrap_or_else(|| images.join(format!("{id}.png")))
+    }
+
+    /// Edits a text clip in place (it keeps its position in the list).
+    pub fn set_text(&mut self, id: u64, text: String) {
+        if let Some(it) = self.items.iter_mut().find(|i| i.id == id) {
+            it.hash = hash(b'T', text.as_bytes());
+            it.bytes = text.len() as u64;
+            it.content = Content::Text { text };
+            self.changed();
+        }
+    }
+
+    /// Records an edited image (its files are already written).
+    pub fn set_image(&mut self, id: u64, width: u32, height: u32, hash: u64, bytes: u64) {
+        if let Some(it) = self.items.iter_mut().find(|i| i.id == id) {
+            it.hash = hash;
+            it.bytes = bytes;
+            it.content = Content::Image { width, height };
+            self.changed();
+        }
     }
     /// Thumbnails are JPEG for opaque images (much smaller), PNG when there is transparency.
     pub fn thumb_path(&self, id: u64) -> PathBuf {
@@ -229,8 +251,10 @@ impl Store {
     }
 }
 
+pub const IMAGE_EXTS: [&str; 3] = ["png", "jpg", "webp"];
+
 fn image_files(images: &Path, id: u64) -> impl Iterator<Item = PathBuf> + '_ {
-    ["png", "thumb.png", "thumb.jpg"].into_iter().map(move |ext| images.join(format!("{id}.{ext}")))
+    IMAGE_EXTS.into_iter().chain(["thumb.png", "thumb.jpg"]).map(move |ext| images.join(format!("{id}.{ext}")))
 }
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
@@ -331,6 +355,20 @@ mod tests {
         assert_eq!(s.items.len(), 1);
         assert_eq!(s.items[0].text(), Some("keep"));
         assert!(Store::open(s.dir.clone()).items[0].protected); // saved to disk
+    }
+
+    #[test]
+    fn edited_text_keeps_its_place_and_is_saved() {
+        let mut s = temp_store("edit");
+        add_text(&mut s, "first");
+        add_text(&mut s, "second");
+        let id = s.items[1].id;
+        s.set_text(id, "edited".into());
+        assert_eq!(s.items[1].text(), Some("edited"));
+        assert_eq!(s.items[1].hash, hash(b'T', b"edited"));
+        assert_eq!(Store::open(s.dir.clone()).items[1].text(), Some("edited"));
+        // Copying the edited text again counts as a duplicate of it.
+        assert_eq!(add_text(&mut s, "edited"), Check::Moved);
     }
 
     #[test]

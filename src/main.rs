@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod store; // history + settings on disk
+mod text; // code colors, Base64, find/replace, path detection
 mod ui; // the window
 mod win; // clipboard, keyboard hook, tray icon (Win32)
 
