@@ -1,6 +1,7 @@
 // Release builds are GUI apps: no console window pops up.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod install; // installing from the downloaded .exe + automatic updates
 mod store; // history + settings on disk
 mod text; // code colors, Base64, find/replace, path detection
 mod ui; // the window
@@ -12,6 +13,10 @@ use std::sync::{mpsc, Arc, Mutex};
 fn main() -> eframe::Result {
     // "--background" is used when Windows starts us at sign-in: stay in the tray.
     let background = std::env::args().any(|a| a == "--background");
+    // Started from Downloads (not the installed copy)? Offer to install it.
+    if !background && install::offer_install() {
+        return Ok(());
+    }
     if win::already_running(!background) {
         return Ok(());
     }
@@ -31,6 +36,7 @@ fn main() -> eframe::Result {
     win::init(store.clone(), recorded_tx);
     win::spawn_hook();
     win::spawn_tray();
+    install::spawn_updater(store.clone());
 
     let icon = image::load_from_memory(include_bytes!("../assets/rustclip.png")).expect("bundled icon").into_rgba8();
     let options = eframe::NativeOptions {

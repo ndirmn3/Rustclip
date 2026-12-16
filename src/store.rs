@@ -34,6 +34,7 @@ pub struct Settings {
     pub shortcut: Shortcut,
     pub show_preview: bool,
     pub auto_clear_days: i64, // 0 = never
+    pub auto_update: bool,
 }
 
 /// "Clear history automatically" choices, in days. 0 means never.
@@ -48,6 +49,7 @@ impl Default for Settings {
             shortcut: Shortcut::default(),
             show_preview: true,
             auto_clear_days: 0,
+            auto_update: true,
         }
     }
 }

@@ -1,7 +1,16 @@
 # Installs (or updates) Rustclip for the current Windows user. No admin rights needed.
 # Puts it in %LOCALAPPDATA%\Programs\Rustclip, adds it to Settings > Installed apps,
-# the Start menu and the desktop, then starts it. Run it via install.cmd.
+# the Start menu and the desktop, then starts it. Run by install.cmd, or by Rustclip.exe itself.
+# -Update (automatic updates): restart Rustclip in the tray instead of opening its window.
+param([switch]$Update)
 $ErrorActionPreference = "Stop"
+trap {
+    if (-not $Update) {
+        Add-Type -AssemblyName System.Windows.Forms
+        [void][System.Windows.Forms.MessageBox]::Show("Rustclip couldn't be installed:`n`n$_", "Rustclip")
+    }
+    exit 1
+}
 $src = Join-Path $PSScriptRoot "Rustclip.exe"
 $dir = Join-Path $env:LOCALAPPDATA "Programs\Rustclip"
 $exe = Join-Path $dir "Rustclip.exe"
@@ -47,4 +56,4 @@ foreach ($folder in [Environment]::GetFolderPath("Programs"), [Environment]::Get
 }
 
 # Starting it also points "Start with Windows" at the installed copy.
-Start-Process $exe
+if ($Update) { Start-Process $exe -ArgumentList "--background" } else { Start-Process $exe }

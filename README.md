@@ -6,13 +6,15 @@ A fast clipboard manager for Windows 11, written in Rust. Press **Win + V** to o
 
 Get the latest version from the **[Releases](../../releases/latest)** page (Windows 10/11, 64-bit):
 
-- **`Rustclip-v<version>-windows-x64.zip`** (recommended): unzip it and double-click
-  `install.cmd`. Rustclip installs for your Windows account only (no admin password), into
-  `%LOCALAPPDATA%\Programs\Rustclip`, with Start menu and desktop shortcuts. To remove it:
-  **Settings → Apps → Installed apps → Rustclip → Uninstall**. Uninstalling asks whether to
-  also delete your saved history.
-- **`Rustclip.exe`**: the app alone. Download it and double-click it to run Rustclip without
-  installing. It won't appear in Installed apps.
+- **`Rustclip.exe`** (recommended): download it and double-click it. It asks whether to
+  **install** it (Yes) or just **run this copy** (No). Installing is for your Windows account
+  only (no admin password): it goes in `%LOCALAPPDATA%\Programs\Rustclip`, gets Start menu and
+  desktop shortcuts, and appears in **Settings → Apps → Installed apps**, where you can
+  uninstall it. Uninstalling asks whether to also delete your saved history.
+- **`Rustclip-v<version>-windows-x64.zip`**: the same installer as a zip. Unzip it and
+  double-click `install.cmd`.
+
+Running Rustclip.exe again over an installed copy (for example a newer download) updates it.
 
 Windows may show a "Windows protected your PC" warning because the app isn't signed: click
 **More info → Run anyway**.
@@ -64,9 +66,29 @@ when it starts again it saves whatever is on the clipboard at that moment.
 **Settings → Clear history automatically** deletes clips older than 1, 7, 30 or 90 days
 (default: Never). Protected clips are always kept.
 
+**Settings → Automatic updates** (on by default): once a day the installed copy asks GitHub
+for the latest release of this project. If it's newer, Rustclip downloads `Rustclip.exe` in the
+background and installs it the next time you close the window, then keeps running in the tray.
+Pre-releases are never installed automatically. Settings shows the last result ("Up to date",
+"Downloading…"). A copy that isn't installed never updates itself.
+
 Your history lives in `%LOCALAPPDATA%\Rustclip` (`history.json`, `settings.json`, `images\`).
 Images are saved as lossless PNG (or JPEG / WebP if you convert them); previews of opaque images are small JPEGs.
 If Rustclip ever crashes, the reason is written to `crash.log` in that folder.
+
+## Privacy
+
+- Everything Rustclip saves stays on your computer, in `%LOCALAPPDATA%\Rustclip`. Nothing is
+  uploaded, and there's no tracking or analytics.
+- Clips are stored **unencrypted**. Anything you copy is saved, including passwords you copy by
+  hand (secrets copied from password managers that mark them as private are skipped). Delete
+  clips you don't want kept, or use **Clear history automatically**.
+- The only internet connection is **Automatic updates**: once a day it asks
+  `api.github.com` for the latest release and, when there's a new one, downloads it from
+  `github.com`. GitHub sees your IP address and the Rustclip version, like any download. Turn
+  it off in Settings to make Rustclip never connect to the internet.
+
+Rustclip is free software under the [MIT License](LICENSE): it comes as is, without warranty.
 
 ## Project folders
 
@@ -103,19 +125,23 @@ git commit -m "Describe what you changed"
 git push
 ```
 
-(First time only: create an empty repository on github.com, then
-`git remote add origin https://github.com/<you>/rustclip.git` and `git push -u origin main`.)
+(First time only: `git remote add origin https://github.com/ndirmn3/Rustclip.git` and
+`git push -u origin main`.)
 To publish a release: GitHub → your repo → **Releases → Draft a new release**, then:
 
 | From `releases\` | What to do |
 |---|---|
-| `Rustclip-v<version>-windows-x64.zip` | upload: the main download (already holds the exe and the install/uninstall scripts) |
-| `Rustclip.exe` | upload (optional): for running without installing |
+| `Rustclip.exe` | upload, **always with this exact name**: the main download, and what automatic updates download |
+| `Rustclip-v<version>-windows-x64.zip` | upload: the same installer as a zip |
 | `notes.md` | don't upload: copy its title and tag into the form, tick **Set as a pre-release** if its label says so, and paste the text below `---` into the description |
 | `install.cmd`, `install.ps1`, `uninstall.ps1` | don't upload: they're already in the zip |
 
 GitHub adds "Source code" downloads to every release by itself. The `releases` folder is
 outside the git repository on purpose, so `git push` never uploads it.
+
+Publishing a normal (not pre-) release is what installs it on everyone's computer within a
+day, through automatic updates. Keep two-step sign-in on for your GitHub account: whoever
+controls it controls what gets installed.
 
 ## How the code is organized
 
@@ -129,7 +155,8 @@ src/win.rs        everything that talks to Windows: clipboard, Win+V, tray icon,
 src/ui.rs         the window you see, drawn with egui
 src/editor.rs     the larger preview: text and image editing (a part of ui.rs)
 src/text.rs       code language detection + colors, Base64, find/replace, Windows paths (+ tests)
-installer/        install.cmd / install.ps1 / uninstall.ps1 (per-user install, Installed apps entry)
+src/install.rs    installing from the downloaded .exe, and automatic updates from GitHub (+ tests)
+installer/        install.cmd / install.ps1 / uninstall.ps1 (per-user install, Installed apps entry; built into the .exe too)
 ```
 
 ### The big ideas, in the order things happen

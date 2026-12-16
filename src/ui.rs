@@ -55,6 +55,7 @@ const I_KEYBOARD: char = '\u{E765}';
 const I_DUP: char = '\u{E8C8}';
 const I_LIMIT: char = '\u{E9D9}';
 const I_POWER: char = '\u{E7E8}';
+const I_UPDATE: char = '\u{E895}'; // Sync
 const I_FOLDER: char = '\u{E8B7}';
 const I_QUIT: char = '\u{E711}';
 const I_LOCK: char = '\u{E72E}';
@@ -1262,6 +1263,15 @@ impl App {
                 if toggle(ui, &mut set.start_at_login).changed() {
                     win::set_run_at_login(set.start_at_login);
                     save = true;
+                }
+            });
+
+            let status = crate::install::status();
+            let desc = if status.is_empty() { "Checks GitHub once a day and installs new versions while Rustclip is closed".to_string() } else { status };
+            self.setting_row(ui, I_UPDATE, "Automatic updates", &desc, 80.0, |ui| {
+                if toggle(ui, &mut set.auto_update).changed() {
+                    save = true;
+                    crate::install::check_soon();
                 }
             });
 
