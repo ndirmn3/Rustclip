@@ -40,10 +40,14 @@ static STORE: OnceLock<Arc<Mutex<Store>>> = OnceLock::new();
 static RECORDED: OnceLock<Mutex<Sender<Option<Shortcut>>>> = OnceLock::new();
 static CTX: OnceLock<eframe::egui::Context> = OnceLock::new();
 
-const WM_APP_TOGGLE: u32 = WM_APP + 1;
+static F24_REGISTERED: AtomicU32 = AtomicU32::new(0); // bit n = F24 with modifier set n is ours
+
 const WM_APP_OPEN: u32 = WM_APP + 2;
+const TIMER_AUTO_CLEAR: usize = 1;
 const WM_APP_TRAY: u32 = WM_APP + 3;
 const WM_APP_COPY: u32 = WM_APP + 4;
+const WM_APP_HOTKEY: u32 = WM_APP + 5; // shortcut changed: re-register it
+const HOTKEY_SHORTCUT: i32 = 1;
 const MASK_KEY: u16 = 0xE8; // unassigned key, sent so Windows doesn't open Start after Win+<key>
 const TRAY_CLASS: &str = "RustclipTray";
 const THUMB_MAX: u32 = 400;
@@ -161,24 +165,9 @@ pub fn show_main() {
         if attached {
             AttachThreadInput(me, fg_thread, 0);
         }
-        if GetForegroundWindow() != h {
-            // Last resort: a key event of our own counts as "recent input", which Windows
-            // accepts as permission to take focus.
-            tap_key(VK_MENU);
-            SetForegroundWindow(h);
-        }
     }
     JUST_SHOWN.store(true, SeqCst);
     repaint();
-}
-
-unsafe fn toggle_main() {
-    let h = MAIN_HWND.load(SeqCst) as HWND;
-    if IsWindowVisible(h) != 0 && IsIconic(h) == 0 && GetForegroundWindow() == h {
-        hide_main();
-    } else {
-        show_main();
-    }
 }
 
 pub fn quit() -> ! {
@@ -199,6 +188,17 @@ fn pack(s: Shortcut) -> u32 {
 
 pub fn set_shortcut(s: Shortcut) {
     SHORTCUT.store(pack(s), SeqCst);
+    unsafe { PostMessageW(TRAY_HWND.load(SeqCst) as HWND, WM_APP_HOTKEY, 0, 0) };
+}
+
+/// Also register the shortcut as a normal hotkey: unlike the hook, it works while an
+/// administrator app is in front. Windows keeps Win+V for itself unless the user frees it
+/// (Explorer\Advanced\DisabledHotkeys = "V"), so for Win+V this usually fails and the hook does the job.
+unsafe fn register_shortcut(h: HWND) {
+    UnregisterHotKey(h, HOTKEY_SHORTCUT);
+    let p = SHORTCUT.load(SeqCst);
+    let mods = (p >> 18 & 1) * MOD_ALT | (p >> 17 & 1) * MOD_CONTROL | (p >> 19 & 1) * MOD_SHIFT | (p >> 16 & 1) * MOD_WIN;
+    RegisterHotKey(h, HOTKEY_SHORTCUT, mods | MOD_NOREPEAT, p & 0xFFFF);
 }
 
 pub fn set_recording(on: bool) {
@@ -234,6 +234,21 @@ unsafe fn mask_modifier_release(s: Shortcut) {
     }
 }
 
+/// Windows only lets a background app jump to the front if it received the last input.
+/// A hotkey registered with RegisterHotKey counts, so instead of opening the window
+/// directly, the hook "presses" an invisible F24 hotkey that Rustclip registered (see
+/// spawn_tray). F24 also stops Start from opening when Win is released.
+unsafe fn open_via_hotkey(s: Shortcut) {
+    let mods = (s.alt as u32) | (s.ctrl as u32) << 1 | (s.shift as u32) << 2 | (s.win as u32) << 3;
+    if F24_REGISTERED.load(SeqCst) & (1 << mods) != 0 {
+        tap_key(VK_F24);
+    } else {
+        // Another app owns that F24 combo: open directly (may stay behind other windows).
+        mask_modifier_release(s);
+        PostMessageW(TRAY_HWND.load(SeqCst) as HWND, WM_APP_OPEN, 0, 0);
+    }
+}
+
 /// Press and release one key.
 unsafe fn tap_key(vk: u16) {
     let mut inputs: [INPUT; 2] = std::mem::zeroed();
@@ -253,7 +268,7 @@ unsafe extern "system" fn hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESUL
         if !down && vk as u32 == target & 0xFFFF {
             HOTKEY_HELD.store(false, SeqCst);
         }
-        if down && vk != MASK_KEY && !is_modifier(vk) {
+        if down && vk != MASK_KEY && vk != VK_F24 && !is_modifier(vk) {
             let s = pressed_with(vk);
             let any_mod = s.win || s.ctrl || s.alt || s.shift;
             if RECORDING.load(SeqCst) {
@@ -267,10 +282,11 @@ unsafe extern "system" fn hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESUL
                     return 1; // swallow it so Windows doesn't act on it
                 }
             } else if any_mod && pack(s) == target {
-                mask_modifier_release(s);
-                // Holding the keys auto-repeats; only toggle on the first press.
-                if !HOTKEY_HELD.swap(true, SeqCst) {
-                    PostMessageW(TRAY_HWND.load(SeqCst) as HWND, WM_APP_TOGGLE, 0, 0);
+                // Holding the keys auto-repeats; only open on the first press.
+                if HOTKEY_HELD.swap(true, SeqCst) {
+                    mask_modifier_release(s);
+                } else {
+                    open_via_hotkey(s);
                 }
                 return 1;
             }
@@ -279,8 +295,9 @@ unsafe extern "system" fn hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESUL
     CallNextHookEx(null_mut(), code, wp, lp)
 }
 
-/// shortcut: low-level hooks don't see keys while an app running as administrator is focused;
-/// Rustclip would need to run elevated too to catch Win+V there.
+/// shortcut: low-level hooks don't see keys while an app running as administrator is focused
+/// (Windows' UIPI rule). Fix if needed: sign the exe, install it under Program Files and add
+/// uiAccess="true" to its manifest, which lets accessibility-style tools see those keys.
 pub fn spawn_hook() {
     std::thread::spawn(|| unsafe {
         SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), GetModuleHandleW(null()), 0);
@@ -330,7 +347,18 @@ pub fn spawn_tray() {
         TRAY_HWND.store(h as isize, SeqCst);
         TASKBAR_CREATED.store(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()), SeqCst);
         add_tray_icon(h);
+        // F24 with every modifier combination, so the hook can "press" it while the user is
+        // still holding the shortcut's own modifiers (see open_via_hotkey).
+        for mods in 0..16u32 {
+            if RegisterHotKey(h, 0x100 + mods as i32, mods | MOD_NOREPEAT, VK_F24 as u32) != 0 {
+                F24_REGISTERED.fetch_or(1 << mods, SeqCst);
+            }
+        }
+        register_shortcut(h);
         AddClipboardFormatListener(h);
+        capture(); // save what was copied while Rustclip wasn't running (the latest copy only)
+        auto_clear();
+        SetTimer(h, TIMER_AUTO_CLEAR, 60 * 60 * 1000, None); // re-check every hour
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
@@ -342,8 +370,9 @@ pub fn spawn_tray() {
 unsafe extern "system" fn tray_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_CLIPBOARDUPDATE => capture(),
-        WM_APP_TOGGLE => toggle_main(),
-        WM_APP_OPEN => show_main(),
+        WM_HOTKEY | WM_APP_OPEN => show_main(), // always opens and brings to front
+        WM_APP_HOTKEY => register_shortcut(h),
+        WM_TIMER if wp == TIMER_AUTO_CLEAR => auto_clear(),
         WM_APP_COPY => copy_item(wp as u64),
         WM_APP_TRAY => match lp as u32 {
             WM_LBUTTONUP => show_main(),
@@ -359,6 +388,15 @@ unsafe extern "system" fn tray_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         _ => return DefWindowProcW(h, msg, wp, lp),
     }
     0
+}
+
+/// Deletes clips older than the "Clear history automatically" setting.
+fn auto_clear() {
+    if let Some(store) = STORE.get() {
+        if lock(store).prune(chrono::Local::now().timestamp()) > 0 {
+            repaint();
+        }
+    }
 }
 
 unsafe fn tray_data(h: HWND) -> NOTIFYICONDATAW {

@@ -6,7 +6,7 @@ A fast clipboard manager for Windows 11, written in Rust. Press **Win + V** to o
 
 | Do this | To |
 |---|---|
-| **Win + V** | open / hide Rustclip (changeable in Settings) |
+| **Win + V** | open Rustclip, or bring it to the front (changeable in Settings) |
 | **Click** a row | copy it to the clipboard (window stays open) |
 | Hover a row | see the full text or image in the preview pane |
 | Checkbox, **Ctrl+click**, **Shift+click** | select items |
@@ -21,7 +21,11 @@ The footer shows how many items are in the current view and how much disk space 
 (and the same for your selection). The sidebar's **Storage** line shows the total.
 
 Closing the window only hides it: Rustclip keeps recording from the system tray
-(right-click the tray icon → **Quit** to stop it).
+(right-click the tray icon → **Quit** to stop it). While Rustclip is quit nothing is recorded;
+when it starts again it saves whatever is on the clipboard at that moment.
+
+**Settings → Clear history automatically** deletes clips older than 1, 7, 30 or 90 days
+(default: Never). Protected clips are always kept.
 
 Your history lives in `%LOCALAPPDATA%\Rustclip` (`history.json`, `settings.json`, `images\`).
 Images are saved as lossless PNG; previews of opaque images are small JPEGs.
@@ -45,6 +49,9 @@ cargo run                    # build a debug version and start it (shows a conso
 cargo test                   # run the tests in src/store.rs
 .\release.ps1                # test, build the fast version, copy it to ..\releases, and start it
 ```
+
+Before a new release, raise `version` in `Cargo.toml` and update `..\releases\notes.md`
+(the release title, tag and label at the top, then what changed).
 
 The desktop shortcut and "Start with Windows" run `releases\Rustclip.exe`, so `cargo run`
 never fights with the copy you use every day (quit it from the tray first: only one
@@ -85,7 +92,9 @@ src/ui.rs         the window you see, drawn with egui
    Big images are written to PNG files *outside* the lock, so the UI never freezes.
 3. **Keyboard thread** (`win::spawn_hook`): Windows reserves Win+V for its own panel, so the
    normal hotkey API can't have it. Instead we install a *low-level keyboard hook* that sees
-   every key press first, swallows the shortcut, and tells the window to show itself.
+   every key press first and swallows the shortcut. Windows only lets an app jump in front
+   of other windows if it got the last input, so the hook then "presses" an invisible F24
+   hotkey that Rustclip registered; that hotkey message is what opens the window.
 4. **The window** (`ui.rs`) is redrawn only when something happens (mouse, keys, a new
    copy). egui is an "immediate mode" UI: each redraw, the code describes what the screen
    should look like. When hidden, it uses no CPU.
@@ -103,12 +112,15 @@ src/ui.rs         the window you see, drawn with egui
 ### Ideas to try next
 
 - Change a color at the top of `src/ui.rs` (e.g. `ACCENT`) and `cargo run`.
-- Add a "Pin" feature: a `pinned: bool` on `Item` in `store.rs`, a button in `ui.rs`.
 - Auto-paste after picking an item (send Ctrl+V with `SendInput`, like `mask_modifier_release`).
 
 ## Known limits
 
 - Win+V isn't caught while an app running **as administrator** is focused (Windows blocks
-  low-level hooks from seeing elevated windows).
+  low-level hooks from seeing elevated windows), so Windows' own panel opens instead.
+  A shortcut without Win (e.g. Ctrl+Shift+V) works there too, because Rustclip can register it
+  as a normal hotkey. Win+V can also work there if Windows' own Win+V is turned off: set the
+  text value `DisabledHotkeys` = `V` in
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced`, then sign out and back in.
 - Copied *files* (in File Explorer) aren't recorded — only text and images.
 - History is one JSON file rewritten on each change; fine for thousands of items.

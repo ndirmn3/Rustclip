@@ -2,7 +2,7 @@
 //! Visual language follows the Files-app reference: light gray chrome, a white content
 //! card with a rounded top-left corner, Segoe UI text and Segoe Fluent icons.
 
-use crate::store::{Content, Item, Shortcut, Store, LIMITS};
+use crate::store::{Content, Item, Shortcut, Store, AUTO_CLEAR_DAYS, LIMITS};
 use crate::win::{self, lock};
 use eframe::egui::{
     self, pos2, text::LayoutJob, vec2, Align, Align2, Color32, ColorImage, CornerRadius, FontData, FontDefinitions,
@@ -54,6 +54,7 @@ const I_POWER: char = '\u{E7E8}';
 const I_FOLDER: char = '\u{E8B7}';
 const I_QUIT: char = '\u{E711}';
 const I_LOCK: char = '\u{E72E}';
+const I_CLEAR_AUTO: char = '\u{E823}'; // Recent (clock)
 const I_MIN: char = '\u{E921}';
 const I_MAX: char = '\u{E922}';
 const I_RESTORE: char = '\u{E923}';
@@ -111,6 +112,7 @@ pub struct App {
     recording: bool,
     toast: Option<(String, f64)>,
     confirm_clear_until: f64,
+    confirm_quit_until: f64,
     pending_delete: bool, // set by the right-click menu, applied after the list is drawn
     pending_protect: Option<u64>,
     scroll_to: Option<f32>,
@@ -156,6 +158,7 @@ impl App {
             recording: false,
             toast: None,
             confirm_clear_until: 0.0,
+            confirm_quit_until: 0.0,
             pending_delete: false,
             pending_protect: None,
             scroll_to: None,
@@ -354,6 +357,30 @@ fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
     p.circle_filled(pos2(x, rect.center().y), r, if *on { Color32::WHITE } else { Color32::from_rgb(0x5D, 0x5D, 0x5D) });
     resp.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, *on, ""));
     resp
+}
+
+/// Segmented picker (like the view switcher in the reference). Returns the newly picked value.
+fn segmented<T: PartialEq + Copy>(ui: &mut Ui, id: &str, options: &[(T, String)], current: T) -> Option<T> {
+    let (r, _) = ui.allocate_exact_size(vec2(300.0, 32.0), Sense::hover());
+    ui.painter().rect_filled(r, 6, BG);
+    let seg_w = r.width() / options.len() as f32;
+    let mut picked = None;
+    for (i, (value, label)) in options.iter().enumerate() {
+        let sr = Rect::from_min_size(pos2(r.left() + i as f32 * seg_w, r.top()), vec2(seg_w, r.height())).shrink(3.0);
+        let resp = ui.interact(sr, Id::new((id, i)), Sense::click());
+        let on = *value == current;
+        if on {
+            ui.painter().rect(sr, 4, Color32::WHITE, Stroke::new(1.0_f32, Color32::from_rgb(0xDA, 0xDA, 0xDA)), StrokeKind::Inside);
+        } else if resp.hovered() {
+            ui.painter().rect_filled(sr, 4, NAV_HOVER);
+        }
+        ui.painter().text(sr.center(), Align2::CENTER_CENTER, label, if on { semibold(13.0) } else { font(13.0) }, TEXT);
+        resp.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, true, on, label));
+        if resp.clicked() && !on {
+            picked = Some(*value);
+        }
+    }
+    picked
 }
 
 fn checkbox_mark(ui: &Ui, rect: Rect, checked: bool) {
@@ -1135,25 +1162,21 @@ impl App {
             }
 
             self.setting_row(ui, I_LIMIT, "History limit", "When full, new copies aren't saved until you delete some", 330.0, |ui| {
-                let (r, _) = ui.allocate_exact_size(vec2(290.0, 32.0), Sense::hover());
-                ui.painter().rect_filled(r, 6, BG);
-                let seg_w = r.width() / LIMITS.len() as f32;
-                for (i, &limit) in LIMITS.iter().enumerate() {
-                    let sr = Rect::from_min_size(pos2(r.left() + i as f32 * seg_w, r.top()), vec2(seg_w, r.height())).shrink(3.0);
-                    let label = if limit == 0 { "Unlimited".to_string() } else { limit.to_string() };
-                    let resp = ui.interact(sr, Id::new(("limit", i)), Sense::click());
-                    let on = set.limit == limit;
-                    if on {
-                        ui.painter().rect(sr, 4, Color32::WHITE, Stroke::new(1.0_f32, Color32::from_rgb(0xDA, 0xDA, 0xDA)), StrokeKind::Inside);
-                    } else if resp.hovered() {
-                        ui.painter().rect_filled(sr, 4, NAV_HOVER);
-                    }
-                    ui.painter().text(sr.center(), Align2::CENTER_CENTER, &label, if on { semibold(13.0) } else { font(13.0) }, TEXT);
-                    resp.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, true, on, &label));
-                    if resp.clicked() && !on {
-                        set.limit = limit;
-                        save = true;
-                    }
+                let options: Vec<_> = LIMITS.iter().map(|&l| (l, if l == 0 { "Unlimited".to_string() } else { l.to_string() })).collect();
+                if let Some(limit) = segmented(ui, "limit", &options, set.limit) {
+                    set.limit = limit;
+                    save = true;
+                }
+            });
+
+            let mut pruned = false;
+            self.setting_row(ui, I_CLEAR_AUTO, "Clear history automatically", "Deletes clips older than this. Protected clips are kept.", 330.0, |ui| {
+                let options: Vec<_> =
+                    AUTO_CLEAR_DAYS.iter().map(|&d| (d, match d { 0 => "Never".to_string(), 1 => "1 day".to_string(), _ => format!("{d} days") })).collect();
+                if let Some(days) = segmented(ui, "auto-clear", &options, set.auto_clear_days) {
+                    set.auto_clear_days = days;
+                    save = true;
+                    pruned = true;
                 }
             });
 
@@ -1171,15 +1194,32 @@ impl App {
                 }
             });
 
-            self.setting_row(ui, I_QUIT, "Quit Rustclip", "Stops saving copies. Windows' own Win + V comes back until you reopen Rustclip.", 100.0, |ui| {
-                if button(ui, "Quit").clicked() {
+            let now = ui.input(|i| i.time);
+            let confirming = now < self.confirm_quit_until;
+            let mut quit_clicked = false;
+            self.setting_row(
+                ui,
+                I_QUIT,
+                "Quit Rustclip",
+                "Copies made while it's closed aren't saved. To just hide the window, press Esc.",
+                170.0,
+                |ui| quit_clicked = button(ui, if confirming { "Click again to quit" } else { "Quit" }).clicked(),
+            );
+            if quit_clicked {
+                if confirming {
                     win::quit();
                 }
-            });
+                self.confirm_quit_until = now + 3.0;
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs(3));
+            }
 
             if save {
                 s.settings = set;
                 s.save_settings();
+            }
+            if pruned {
+                s.prune(chrono::Local::now().timestamp());
+                self.refilter(s);
             }
         });
     }

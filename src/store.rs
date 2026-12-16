@@ -33,7 +33,11 @@ pub struct Settings {
     pub limit: usize,
     pub shortcut: Shortcut,
     pub show_preview: bool,
+    pub auto_clear_days: i64, // 0 = never
 }
+
+/// "Clear history automatically" choices, in days. 0 means never.
+pub const AUTO_CLEAR_DAYS: [i64; 5] = [0, 1, 7, 30, 90];
 
 impl Default for Settings {
     fn default() -> Self {
@@ -43,6 +47,7 @@ impl Default for Settings {
             limit: 1000,
             shortcut: Shortcut::default(),
             show_preview: true,
+            auto_clear_days: 0,
         }
     }
 }
@@ -152,6 +157,13 @@ impl Store {
 
     /// Step 1 of saving a copy: handle duplicates and the limit, or reserve an id.
     pub fn check(&mut self, hash: u64, now: i64) -> Check {
+        // Copying the newest item again never adds a duplicate, even with duplicates allowed
+        // (apps that announce one copy twice, or Rustclip re-reading the clipboard at start).
+        if self.items.first().is_some_and(|it| it.hash == hash) {
+            self.items[0].time = now;
+            self.changed();
+            return Check::Moved;
+        }
         if self.settings.ignore_duplicates {
             if let Some(i) = self.items.iter().position(|it| it.hash == hash) {
                 let mut it = self.items.remove(i);
@@ -176,6 +188,17 @@ impl Store {
     pub fn insert(&mut self, item: Item) {
         self.items.insert(0, item);
         self.changed();
+    }
+
+    /// "Clear history automatically": deletes unprotected items older than the setting.
+    pub fn prune(&mut self, now: i64) -> usize {
+        let days = self.settings.auto_clear_days;
+        if days <= 0 {
+            return 0;
+        }
+        let cutoff = now - days * 86_400;
+        let old: HashSet<u64> = self.items.iter().filter(|it| it.time < cutoff).map(|it| it.id).collect();
+        if old.is_empty() { 0 } else { self.delete(&old) }
     }
 
     /// Deletes the given items except protected ones. Returns how many were deleted.
@@ -261,8 +284,26 @@ mod tests {
         assert_eq!(s.items[0].text(), Some("a"));
 
         s.settings.ignore_duplicates = false;
-        assert!(matches!(add_text(&mut s, "a"), Check::New(_)));
+        assert!(matches!(add_text(&mut s, "b"), Check::New(_)));
         assert_eq!(s.items.len(), 3);
+        // ...but re-copying the newest item never duplicates it.
+        assert_eq!(add_text(&mut s, "b"), Check::Moved);
+        assert_eq!(s.items.len(), 3);
+    }
+
+    #[test]
+    fn auto_clear_removes_old_unprotected_items() {
+        let mut s = temp_store("prune");
+        add_text(&mut s, "old");
+        add_text(&mut s, "old-protected");
+        add_text(&mut s, "new");
+        s.items[0].time = 10 * 86_400; // "new" copied on day 10, the others on day 0
+        s.items[1].protected = true;
+        assert_eq!(s.prune(10 * 86_400), 0); // Never by default
+        s.settings.auto_clear_days = 7;
+        assert_eq!(s.prune(10 * 86_400), 1);
+        let left: Vec<_> = s.items.iter().filter_map(|i| i.text()).collect();
+        assert_eq!(left, ["new", "old-protected"]);
     }
 
     #[test]
