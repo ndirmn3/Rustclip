@@ -1,19 +1,16 @@
-// Release builds are GUI apps: no console window pops up.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod install; // installing from the downloaded .exe + automatic updates
-mod store; // history + settings on disk
-mod text; // code colors, Base64, find/replace, path detection
-mod ui; // the window
-mod win; // clipboard, keyboard hook, tray icon (Win32)
+mod install;
+mod store;
+mod text;
+mod ui;
+mod win;
 
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 
 fn main() -> eframe::Result {
-    // "--background" is used when Windows starts us at sign-in: stay in the tray.
     let background = std::env::args().any(|a| a == "--background");
-    // Started from Downloads (not the installed copy)? Offer to install it.
     if !background && install::offer_install() {
         return Ok(());
     }
@@ -22,7 +19,6 @@ fn main() -> eframe::Result {
     }
 
     let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| ".".into())).join("Rustclip");
-    // If Rustclip ever crashes, leave a note explaining why in crash.log.
     let log = dir.join("crash.log");
     std::panic::set_hook(Box::new(move |info| {
         let _ = std::fs::write(&log, format!("{}\n{info}\n", chrono::Local::now()));
@@ -45,7 +41,7 @@ fn main() -> eframe::Result {
             .with_inner_size([1000.0, 640.0])
             .with_min_inner_size([700.0, 420.0])
             .with_decorations(false)
-            .with_visible(false) // shown by win::show_main
+            .with_visible(false)
             .with_icon(eframe::egui::IconData { width: icon.width(), height: icon.height(), rgba: icon.into_raw() }),
         ..Default::default()
     };

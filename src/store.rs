@@ -1,6 +1,3 @@
-//! Clipboard history + settings, saved as JSON in %LOCALAPPDATA%\Rustclip.
-//! Images live next to it as PNG files: images\<id>.png (full) and <id>.thumb.png (preview).
-
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
@@ -22,22 +19,29 @@ impl Default for Shortcut {
     }
 }
 
-/// History limits offered in Settings. 0 means unlimited.
 pub const LIMITS: [usize; 5] = [100, 500, 1000, 5000, 0];
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
-#[serde(default)] // missing fields in an older settings.json fall back to defaults
+#[serde(default)]
 pub struct Settings {
     pub ignore_duplicates: bool,
     pub start_at_login: bool,
     pub limit: usize,
     pub shortcut: Shortcut,
     pub show_preview: bool,
-    pub auto_clear_days: i64, // 0 = never
+    pub auto_clear_days: i64,
     pub auto_update: bool,
+    pub theme: Theme,
 }
 
-/// "Clear history automatically" choices, in days. 0 means never.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
 pub const AUTO_CLEAR_DAYS: [i64; 5] = [0, 1, 7, 30, 90];
 
 impl Default for Settings {
@@ -45,11 +49,12 @@ impl Default for Settings {
         Settings {
             ignore_duplicates: true,
             start_at_login: true,
-            limit: 1000,
+            limit: 500,
             shortcut: Shortcut::default(),
             show_preview: true,
             auto_clear_days: 0,
             auto_update: true,
+            theme: Theme::System,
         }
     }
 }
@@ -65,10 +70,10 @@ pub enum Content {
 pub struct Item {
     pub id: u64,
     pub hash: u64,
-    pub time: i64, // unix seconds
-    pub bytes: u64, // size on disk: text length, or image + thumbnail files
+    pub time: i64,
+    pub bytes: u64,
     #[serde(default)]
-    pub protected: bool, // protected items survive Delete and Clear history
+    pub protected: bool,
     #[serde(flatten)]
     pub content: Content,
 }
@@ -88,24 +93,20 @@ impl Item {
     }
 }
 
-/// What to do with a freshly copied piece of content.
 #[derive(Debug, PartialEq)]
 pub enum Check {
-    /// Already saved: it was moved to the top.
     Moved,
-    /// History is full; `first` is true only the first time, so we notify once.
-    Full { first: bool },
-    /// Save it under this new id.
+    Full { notify: bool },
     New(u64),
 }
 
 pub struct Store {
     pub dir: PathBuf,
-    pub items: Vec<Item>, // newest first
+    pub items: Vec<Item>,
     pub settings: Settings,
-    pub version: u64, // bumps on every change so the UI knows to refresh
+    pub version: u64,
     next_id: u64,
-    full_warned: bool,
+    last_full: (u64, i64),
 }
 
 /// Stable 64-bit FNV-1a hash (std's hasher may change between Rust versions,
@@ -122,23 +123,26 @@ pub fn hash(kind: u8, data: &[u8]) -> u64 {
 impl Store {
     pub fn open(dir: PathBuf) -> Store {
         let _ = fs::create_dir_all(dir.join("images"));
-        let mut items: Vec<Item> = read_json(&dir.join("history.json")).unwrap_or_default();
+        let history = dir.join("history.json");
+        let mut items: Vec<Item> = read_json(&history).unwrap_or_default();
+        // Older versions wrote it on one line; one clip per block lets "Open File" jump to a clip.
+        if !items.is_empty() && fs::read(&history).is_ok_and(|d| !d.contains(&b'\n')) {
+            write_json(&history, &items);
+        }
         let images = dir.join("images");
         for it in items.iter_mut().filter(|it| it.text().is_none()) {
             it.bytes = image_files(&images, it.id).filter_map(|p| fs::metadata(p).ok()).map(|m| m.len()).sum();
         }
         let settings = read_json(&dir.join("settings.json")).unwrap_or_default();
         let next_id = items.iter().map(|i| i.id).max().map_or(1, |m| m + 1);
-        Store { dir, items, settings, version: 1, next_id, full_warned: false }
+        Store { dir, items, settings, version: 1, next_id, last_full: (0, 0) }
     }
 
-    /// The full image: PNG unless it was converted to JPEG or WebP in the editor.
     pub fn image_path(&self, id: u64) -> PathBuf {
         let images = self.dir.join("images");
         IMAGE_EXTS.iter().map(|ext| images.join(format!("{id}.{ext}"))).find(|p| p.exists()).unwrap_or_else(|| images.join(format!("{id}.png")))
     }
 
-    /// Edits a text clip in place (it keeps its position in the list).
     pub fn set_text(&mut self, id: u64, text: String) {
         if let Some(it) = self.items.iter_mut().find(|i| i.id == id) {
             it.hash = hash(b'T', text.as_bytes());
@@ -148,7 +152,6 @@ impl Store {
         }
     }
 
-    /// Records an edited image (its files are already written).
     pub fn set_image(&mut self, id: u64, width: u32, height: u32, hash: u64, bytes: u64) {
         if let Some(it) = self.items.iter_mut().find(|i| i.id == id) {
             it.hash = hash;
@@ -157,13 +160,11 @@ impl Store {
             self.changed();
         }
     }
-    /// Thumbnails are JPEG for opaque images (much smaller), PNG when there is transparency.
     pub fn thumb_path(&self, id: u64) -> PathBuf {
         let jpg = self.dir.join("images").join(format!("{id}.thumb.jpg"));
         if jpg.exists() { jpg } else { self.dir.join("images").join(format!("{id}.thumb.png")) }
     }
 
-    /// Total size on disk of these items.
     pub fn size_of<'a>(items: impl Iterator<Item = &'a Item>) -> u64 {
         items.map(|i| i.bytes).sum()
     }
@@ -179,7 +180,6 @@ impl Store {
         self.settings.limit != 0 && self.items.len() >= self.settings.limit
     }
 
-    /// Step 1 of saving a copy: handle duplicates and the limit, or reserve an id.
     pub fn check(&mut self, hash: u64, now: i64) -> Check {
         // Copying the newest item again never adds a duplicate, even with duplicates allowed
         // (apps that announce one copy twice, or Rustclip re-reading the clipboard at start).
@@ -198,23 +198,20 @@ impl Store {
             }
         }
         if self.is_full() {
-            let first = !self.full_warned;
-            self.full_warned = true;
-            return Check::Full { first };
+            // Apps often announce one copy twice: notify once per copy, but again for every new copy.
+            let notify = self.last_full.0 != hash || now - self.last_full.1 > 2;
+            self.last_full = (hash, now);
+            return Check::Full { notify };
         }
-        self.full_warned = false;
         self.next_id += 1;
         Check::New(self.next_id - 1)
     }
 
-    /// Step 2: add the item (images are written to disk between step 1 and 2,
-    /// outside the lock, so the UI never waits on PNG encoding).
     pub fn insert(&mut self, item: Item) {
         self.items.insert(0, item);
         self.changed();
     }
 
-    /// "Clear history automatically": deletes unprotected items older than the setting.
     pub fn prune(&mut self, now: i64) -> usize {
         let days = self.settings.auto_clear_days;
         if days <= 0 {
@@ -225,7 +222,6 @@ impl Store {
         if old.is_empty() { 0 } else { self.delete(&old) }
     }
 
-    /// Deletes the given items except protected ones. Returns how many were deleted.
     pub fn delete(&mut self, ids: &HashSet<u64>) -> usize {
         let doomed = |it: &Item| ids.contains(&it.id) && !it.protected;
         let images = self.dir.join("images");
@@ -274,7 +270,7 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
 /// Write to a temp file then rename, so a crash mid-write never corrupts the history.
 fn write_json<T: Serialize>(path: &Path, value: &T) {
     let tmp = path.with_extension("tmp");
-    if let Ok(data) = serde_json::to_vec(value) {
+    if let Ok(data) = serde_json::to_vec_pretty(value) {
         if fs::write(&tmp, data).is_ok() {
             let _ = fs::rename(&tmp, path);
         }
@@ -312,7 +308,6 @@ mod tests {
         s.settings.ignore_duplicates = false;
         assert!(matches!(add_text(&mut s, "b"), Check::New(_)));
         assert_eq!(s.items.len(), 3);
-        // ...but re-copying the newest item never duplicates it.
         assert_eq!(add_text(&mut s, "b"), Check::Moved);
         assert_eq!(s.items.len(), 3);
     }
@@ -323,9 +318,9 @@ mod tests {
         add_text(&mut s, "old");
         add_text(&mut s, "old-protected");
         add_text(&mut s, "new");
-        s.items[0].time = 10 * 86_400; // "new" copied on day 10, the others on day 0
+        s.items[0].time = 10 * 86_400;
         s.items[1].protected = true;
-        assert_eq!(s.prune(10 * 86_400), 0); // Never by default
+        assert_eq!(s.prune(10 * 86_400), 0);
         s.settings.auto_clear_days = 7;
         assert_eq!(s.prune(10 * 86_400), 1);
         let left: Vec<_> = s.items.iter().filter_map(|i| i.text()).collect();
@@ -333,14 +328,15 @@ mod tests {
     }
 
     #[test]
-    fn full_history_blocks_new_items_and_warns_once() {
+    fn full_history_blocks_new_items_and_warns_every_copy() {
         let mut s = temp_store("full");
         s.settings.limit = 2;
         add_text(&mut s, "a");
         add_text(&mut s, "b");
-        assert_eq!(add_text(&mut s, "c"), Check::Full { first: true });
-        assert_eq!(add_text(&mut s, "d"), Check::Full { first: false });
-        assert_eq!(add_text(&mut s, "a"), Check::Moved); // duplicates still work when full
+        assert_eq!(add_text(&mut s, "c"), Check::Full { notify: true });
+        assert_eq!(add_text(&mut s, "c"), Check::Full { notify: false });
+        assert_eq!(add_text(&mut s, "d"), Check::Full { notify: true });
+        assert_eq!(add_text(&mut s, "a"), Check::Moved);
         s.settings.limit = 0;
         assert!(matches!(add_text(&mut s, "c"), Check::New(_)));
     }
@@ -356,7 +352,7 @@ mod tests {
         assert_eq!(s.delete(&all), 1);
         assert_eq!(s.items.len(), 1);
         assert_eq!(s.items[0].text(), Some("keep"));
-        assert!(Store::open(s.dir.clone()).items[0].protected); // saved to disk
+        assert!(Store::open(s.dir.clone()).items[0].protected);
     }
 
     #[test]
@@ -369,7 +365,6 @@ mod tests {
         assert_eq!(s.items[1].text(), Some("edited"));
         assert_eq!(s.items[1].hash, hash(b'T', b"edited"));
         assert_eq!(Store::open(s.dir.clone()).items[1].text(), Some("edited"));
-        // Copying the edited text again counts as a duplicate of it.
         assert_eq!(add_text(&mut s, "edited"), Check::Moved);
     }
 

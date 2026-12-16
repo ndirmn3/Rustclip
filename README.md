@@ -31,7 +31,8 @@ Windows may show a "Windows protected your PC" warning because the app isn't sig
 | Type right after opening, or **Ctrl+F** | search |
 | **↑ ↓** then **Enter** | pick an item with the keyboard (**Space** selects) |
 | **Esc** | clear search → clear selection → hide window |
-| Right-click a row | Copy / Select / Protect / Delete |
+| Click a column name (Content, Copied, Type, Size) | sort by it; click again to reverse (default: Copied, newest first) |
+| Right-click a row | Copy / Select / Protect / **Open File** / Delete |
 | Select → **Protect** | lock important clips: Delete and Clear history skip them (🔒) |
 | ✏️ in the preview | open the editor (see below) |
 | ↗ in a link's preview | open the link in your default browser |
@@ -63,14 +64,29 @@ Closing the window only hides it (it also leaves the taskbar and Alt+Tab): Rustc
 (right-click the tray icon → **Quit** to stop it). While Rustclip is quit nothing is recorded;
 when it starts again it saves whatever is on the clipboard at that moment.
 
+**Open File** (right-click a clip) opens an image's file in your default image app, or opens
+`history.json` for text and links. Visual Studio Code, Notepad++ and Sublime Text jump straight to
+that clip's line; other apps just open the file.
+
+**Settings → History limit**: 100, 500 (default), 1000, 5000 or Unlimited. When full, new copies
+aren't saved and Windows shows a notification for each one. You can't pick a limit below the
+number of clips you have.
+
+**Settings → Appearance**: System (default, follows Windows' light or dark mode), Light or Dark.
+
+**Settings → Reset to default** puts every setting back (after you confirm). Your clips are kept.
+It's unavailable while you have more clips than the default limit of 500.
+
 **Settings → Clear history automatically** deletes clips older than 1, 7, 30 or 90 days
 (default: Never). Protected clips are always kept.
 
 **Settings → Automatic updates** (on by default): once a day the installed copy asks GitHub
 for the latest release of this project. If it's newer, Rustclip downloads `Rustclip.exe` in the
 background and installs it the next time you close the window, then keeps running in the tray.
-Pre-releases are never installed automatically. Settings shows the last result ("Up to date",
-"Downloading…"). A copy that isn't installed never updates itself.
+Pre-releases are never installed automatically. Settings shows the last result ("You're up to date",
+"Downloading…"). Click **Check for updates** to check right away (this works even with automatic
+updates off); if there's a newer version, the button becomes **Update to vX**, which installs it
+now and reopens Rustclip. A copy that isn't installed never updates itself.
 
 Your history lives in `%LOCALAPPDATA%\Rustclip` (`history.json`, `settings.json`, `images\`).
 Images are saved as lossless PNG (or JPEG / WebP if you convert them); previews of opaque images are small JPEGs.

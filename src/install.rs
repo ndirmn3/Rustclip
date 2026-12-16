@@ -1,23 +1,22 @@
-//! Installing Rustclip from the downloaded .exe, and automatic updates from GitHub Releases.
-//! Both run the installer scripts in installer\, which are built into the .exe.
-
 use crate::store::Store;
 use crate::win;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicI64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONQUESTION, MB_YESNO};
 
 const REPO: &str = "ndirmn3/Rustclip";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const NO_WINDOW: u32 = 0x0800_0000; // CREATE_NO_WINDOW: no console window flashes up
+const NO_WINDOW: u32 = 0x0800_0000;
 const DAY: i64 = 24 * 60 * 60;
 
 static STATUS: Mutex<String> = Mutex::new(String::new());
 static LAST_CHECK: AtomicI64 = AtomicI64::new(0);
+static BUSY: AtomicBool = AtomicBool::new(false);
+static AVAILABLE: Mutex<Option<(String, String)>> = Mutex::new(None);
 
 fn install_dir() -> PathBuf {
     PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Programs").join("Rustclip")
@@ -32,8 +31,6 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
-/// Run from anywhere but the install folder (e.g. Downloads): asks whether to install.
-/// Returns true when the installer was started, so this copy should exit.
 pub fn offer_install() -> bool {
     if cfg!(debug_assertions) || is_installed() {
         return false;
@@ -48,8 +45,6 @@ pub fn offer_install() -> bool {
     yes && std::env::current_exe().is_ok_and(|exe| run_installer(&exe, false))
 }
 
-/// Puts `exe` and the installer scripts in a temp folder and starts install.ps1 from there.
-/// install.ps1 closes the running Rustclip, copies the new one into place and starts it.
 fn run_installer(exe: &Path, update: bool) -> bool {
     let dir = std::env::temp_dir().join("Rustclip-install");
     let ok = std::fs::create_dir_all(&dir).is_ok()
@@ -64,9 +59,6 @@ fn run_installer(exe: &Path, update: bool) -> bool {
     ok && cmd.creation_flags(NO_WINDOW).spawn().is_ok()
 }
 
-// ---------------------------------------------------------------- automatic updates
-
-/// What Settings shows under "Automatic updates".
 pub fn status() -> String {
     if cfg!(debug_assertions) {
         "Off in development builds".into()
@@ -81,15 +73,55 @@ fn set_status(s: &str) {
     if let Ok(mut st) = STATUS.lock() {
         *st = s.to_string();
     }
+    win::repaint();
 }
 
-/// Check within a minute (after the setting is turned on).
+pub fn can_update() -> bool {
+    !cfg!(debug_assertions) && is_installed()
+}
+
+pub fn busy() -> bool {
+    BUSY.load(SeqCst)
+}
+
+/// The newer release found by the last check, if any.
+pub fn available() -> Option<String> {
+    AVAILABLE.lock().ok()?.as_ref().map(|(tag, _)| tag.clone())
+}
+
+pub fn check_now() {
+    in_background(|| {
+        latest();
+    });
+}
+
+pub fn update_now() {
+    in_background(|| {
+        let found = AVAILABLE.lock().ok().and_then(|a| a.clone()).or_else(latest);
+        let Some(exe) = found.and_then(|(tag, url)| download(&tag, &url)) else { return };
+        set_status("Installing…");
+        if run_installer(&exe, false) {
+            win::quit();
+        }
+        set_status("Couldn't start the installer");
+    });
+}
+
+fn in_background(f: impl FnOnce() + Send + 'static) {
+    if BUSY.swap(true, SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || {
+        f();
+        BUSY.store(false, SeqCst);
+        win::repaint();
+    });
+}
+
 pub fn check_soon() {
     LAST_CHECK.store(0, SeqCst);
 }
 
-/// Once a day (first a minute after start), looks for a newer release on GitHub. A new version is downloaded
-/// right away but installed only while the window is closed, then Rustclip restarts in the tray.
 pub fn spawn_updater(store: Arc<Mutex<Store>>) {
     if cfg!(debug_assertions) || !is_installed() {
         return;
@@ -103,7 +135,13 @@ pub fn spawn_updater(store: Arc<Mutex<Store>>) {
             continue;
         }
         LAST_CHECK.store(now, SeqCst);
-        let Some(exe) = download_update() else { continue };
+        if BUSY.swap(true, SeqCst) {
+            continue;
+        }
+        let exe = latest().and_then(|(tag, url)| download(&tag, &url).map(|exe| (tag, exe)));
+        BUSY.store(false, SeqCst);
+        let Some((tag, exe)) = exe else { continue };
+        set_status(&format!("{tag} installs the next time you close Rustclip"));
         while on() && (!win::is_hidden() || win::saving()) {
             std::thread::sleep(Duration::from_secs(5));
         }
@@ -113,20 +151,20 @@ pub fn spawn_updater(store: Arc<Mutex<Store>>) {
     });
 }
 
-/// Downloads the latest release's Rustclip.exe if it's newer than this one.
-fn download_update() -> Option<PathBuf> {
+/// Asks GitHub for the latest release. Returns (tag, download url) when it's newer than this copy.
+fn latest() -> Option<(String, String)> {
     set_status("Checking for updates…");
     let fail = |s: &str| {
         set_status(s);
         None
     };
     let Some(json) = curl(&[&format!("https://api.github.com/repos/{REPO}/releases/latest")]) else {
-        return fail("Couldn't reach GitHub. Trying again tomorrow.");
+        return fail("Couldn't reach GitHub. Check your internet connection.");
     };
     let v: serde_json::Value = serde_json::from_slice(&json).unwrap_or_default();
     let tag = v["tag_name"].as_str().unwrap_or_default();
     if !is_newer(tag, VERSION) {
-        return fail(&format!("Up to date (v{VERSION})"));
+        return fail(&format!("You're up to date (v{VERSION})"));
     }
     let asset = v["assets"].as_array().and_then(|a| a.iter().find(|a| a["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("Rustclip.exe"))));
     // Only ever download from this project's own releases.
@@ -134,20 +172,28 @@ fn download_update() -> Option<PathBuf> {
     else {
         return fail(&format!("{tag} is out, but has no Rustclip.exe to download"));
     };
+    let found = (tag.to_string(), url.to_string());
+    if let Ok(mut a) = AVAILABLE.lock() {
+        *a = Some(found.clone());
+    }
+    set_status(&format!("{tag} is available (you have v{VERSION})"));
+    Some(found)
+}
+
+fn download(tag: &str, url: &str) -> Option<PathBuf> {
     set_status(&format!("Downloading {tag}…"));
     let dir = std::env::temp_dir().join("Rustclip-install");
     let exe = dir.join("Rustclip.exe");
     let ok = std::fs::create_dir_all(&dir).is_ok()
         && curl(&["-o", &exe.to_string_lossy(), url]).is_some()
-        && std::fs::read(&exe).is_ok_and(|b| b.len() > 500_000 && b.starts_with(b"MZ")); // a real Windows program
+        && std::fs::read(&exe).is_ok_and(|b| b.len() > 500_000 && b.starts_with(b"MZ"));
     if !ok {
-        return fail("Download failed. Trying again tomorrow.");
+        set_status("Download failed. Check your internet connection.");
+        return None;
     }
-    set_status(&format!("{tag} installs the next time you close Rustclip"));
     Some(exe)
 }
 
-/// Runs Windows' own curl.exe (built into Windows 10 and 11) and returns what it printed.
 fn curl(args: &[&str]) -> Option<Vec<u8>> {
     let curl = PathBuf::from(std::env::var_os("SystemRoot")?).join("System32").join("curl.exe");
     let out = Command::new(curl)
@@ -159,7 +205,6 @@ fn curl(args: &[&str]) -> Option<Vec<u8>> {
     out.status.success().then_some(out.stdout)
 }
 
-/// "v0.5.1" vs "0.5.0". Tags that aren't plain numbers (like "v1.0-beta") never count as newer.
 fn is_newer(tag: &str, current: &str) -> bool {
     let parse = |s: &str| s.trim_start_matches(['v', 'V']).split('.').map(|p| p.parse::<u64>().ok()).collect::<Option<Vec<_>>>();
     matches!((parse(tag), parse(current)), (Some(t), Some(c)) if t > c)

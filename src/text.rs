@@ -1,9 +1,4 @@
-//! Text tools with no UI: code language detection + highlighting, Base64, find/replace,
-//! and Windows path detection.
-
 use std::ops::Range;
-
-// ---------------------------------------------------------------- languages
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Lang {
@@ -76,9 +71,7 @@ impl Lang {
     }
 }
 
-/// Guesses the programming language of copied text; None for plain prose, links, etc.
 pub fn detect(text: &str) -> Option<Lang> {
-    // Only look at the start: enough to decide, and big pastes stay fast.
     let end = (0..=text.len().min(20_000)).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0);
     let t = text[..end].trim();
     if t.len() < 8 || (!t.contains('\n') && t.starts_with("http")) {
@@ -91,7 +84,6 @@ pub fn detect(text: &str) -> Option<Lang> {
     if lower.starts_with("<!doctype html") || lower.starts_with("<html") || (t.starts_with('<') && t.contains("</") && t.ends_with('>')) {
         return Some(Lang::Html);
     }
-    // (pattern, weight). Patterns include punctuation so ordinary sentences rarely match.
     let rules: &[(Lang, &[(&str, u32)])] = &[
         (Lang::Python, &[("def ", 3), ("import ", 1), ("from ", 1), ("elif ", 3), ("self.", 2), ("print(", 2), ("__init__", 3), ("None", 1), ("):\n", 2), ("    return ", 1), ("f\"", 1), ("lambda ", 2), (" in range(", 3)]),
         (Lang::Rust, &[("fn ", 3), ("let mut ", 4), ("::", 1), ("impl ", 3), ("pub fn", 4), ("-> ", 1), ("&str", 3), ("Vec<", 3), ("println!", 4), ("use std", 4), ("#[derive", 4), ("Option<", 2), ("unwrap()", 3), ("match ", 1)]),
@@ -115,7 +107,6 @@ pub fn detect(text: &str) -> Option<Lang> {
             best = Some(*lang);
         }
     }
-    // Code is full of brackets and symbols; prose isn't.
     let symbols = t.chars().filter(|c| "{}()[];=<>:$#".contains(*c)).count();
     (best_score >= 4 && symbols >= 2).then_some(best).flatten()
 }
@@ -140,12 +131,11 @@ pub fn spans(text: &str, lang: Lang) -> Vec<(Range<usize>, Tok)> {
     let mut out = Vec::new();
     let mut i = 0;
     let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || (lang == Lang::Css && c == b'-');
-    let mut in_tag = false; // HTML: between < and >
-    let mut embedded: Option<(Lang, &str)> = None; // HTML: language inside the tag being read
+    let mut in_tag = false;
+    let mut embedded: Option<(Lang, &str)> = None;
     while i < b.len() {
         let rest = &text[i..];
         let c = b[i];
-        // Comments.
         if let Some((open, close)) = lang.block_comment() {
             if rest.starts_with(open) {
                 let end = rest[open.len()..].find(close).map_or(b.len(), |e| i + open.len() + e + close.len());
@@ -155,7 +145,6 @@ pub fn spans(text: &str, lang: Lang) -> Vec<(Range<usize>, Tok)> {
             }
         }
         if let Some(lc) = lang.line_comment() {
-            // "#" isn't a comment in "$#" or "#include"-style C (handled by the C rules).
             if rest.starts_with(lc) && !(lc == "#" && i > 0 && b[i - 1] == b'$') {
                 let end = rest.find('\n').map_or(b.len(), |e| i + e);
                 out.push((i..end, Tok::Comment));
@@ -183,7 +172,6 @@ pub fn spans(text: &str, lang: Lang) -> Vec<(Range<usize>, Tok)> {
                 out.push((i..i + 1, Tok::Tag));
                 in_tag = false;
                 i += 1;
-                // Color what's inside <style> as CSS and inside <script> as JavaScript.
                 if let Some((inner, close)) = embedded.take() {
                     let end = text[i..].to_ascii_lowercase().find(close).map_or(b.len(), |e| i + e);
                     out.extend(spans(&text[i..end], inner).into_iter().map(|(r, t)| (r.start + i..r.end + i, t)));
@@ -193,12 +181,10 @@ pub fn spans(text: &str, lang: Lang) -> Vec<(Range<usize>, Tok)> {
             }
             if !in_tag {
                 i += rest.chars().next().map_or(1, char::len_utf8);
-                continue; // text between tags stays plain
+                continue;
             }
         }
-        // Strings.
         if c == b'"' || c == b'\'' || c == b'`' {
-            // Rust lifetimes ('a) and English apostrophes aren't strings.
             let quote_ok = c != b'\'' || !matches!(lang, Lang::Rust | Lang::Html) || rest.get(2..3) == Some("'") || rest.starts_with("'\\");
             if quote_ok {
                 let mut j = i + 1;
@@ -249,7 +235,7 @@ pub fn spans(text: &str, lang: Lang) -> Vec<(Range<usize>, Tok)> {
             } else if lang == Lang::Css {
                 if next == Some(':') && !matches!(text[j..].trim_start().get(1..2), Some(c) if c.chars().all(char::is_alphabetic)) { Tok::Attr } else { Tok::Plain }
             } else if lang == Lang::Json {
-                Tok::Keyword // true / false / null
+                Tok::Keyword
             } else if c == b'$' || c == b'@' || c == b'#' {
                 Tok::Attr
             } else if is_keyword(lang, word) {
@@ -283,8 +269,6 @@ fn is_keyword(lang: Lang, word: &str) -> bool {
     }
 }
 
-// ---------------------------------------------------------------- Base64
-
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 pub fn base64_encode(data: &[u8]) -> String {
@@ -302,8 +286,6 @@ pub fn base64_encode(data: &[u8]) -> String {
     out
 }
 
-/// Decodes standard or URL-safe Base64 (whitespace and missing padding allowed).
-/// None if it isn't valid Base64 or doesn't decode to text.
 pub fn base64_decode_text(s: &str) -> Option<String> {
     let mut bits = 0u32;
     let mut nbits = 0;
@@ -329,14 +311,11 @@ pub fn base64_decode_text(s: &str) -> Option<String> {
         }
     }
     if nbits >= 6 {
-        return None; // a lone leftover character is never valid
+        return None;
     }
     String::from_utf8(out).ok()
 }
 
-// ---------------------------------------------------------------- find / replace
-
-/// Byte ranges of `needle` in `text`, ignoring case for A-Z (other characters must match exactly).
 pub fn find_all(text: &str, needle: &str) -> Vec<Range<usize>> {
     let (t, n) = (text.as_bytes(), needle.as_bytes());
     let mut out = Vec::new();
@@ -368,8 +347,6 @@ pub fn replace_all(text: &str, needle: &str, with: &str) -> (String, usize) {
     (out, found.len())
 }
 
-// ---------------------------------------------------------------- Windows paths
-
 /// A single Windows path like `C:\Users\me\file.txt` or `\\server\share`, quotes removed.
 /// Local paths must exist (network paths aren't checked: that can hang for seconds).
 pub fn windows_path(text: &str) -> Option<String> {
@@ -399,15 +376,15 @@ mod tests {
         assert_eq!(base64_encode(b"fo"), "Zm8=");
         assert_eq!(base64_decode_text("Zm9v\nYmE"), Some("fooba".into()));
         assert_eq!(base64_decode_text("not base64!"), None);
-        assert_eq!(base64_decode_text("/w=="), None); // valid Base64, but not text
+        assert_eq!(base64_decode_text("/w=="), None);
     }
 
     #[test]
     fn find_and_replace_ignore_case() {
         assert_eq!(find_all("Foo foo fOO", "foo").len(), 3);
         assert_eq!(replace_all("Foo bar foo", "foo", "x"), ("x bar x".into(), 2));
-        assert_eq!(replace_all("aaa", "a", "aa").0, "aaaaaa"); // replacement isn't searched again
-        assert_eq!(find_all("é É", "é").len(), 1); // non-ASCII must match exactly
+        assert_eq!(replace_all("aaa", "a", "aa").0, "aaaaaa");
+        assert_eq!(find_all("é É", "é").len(), 1);
     }
 
     #[test]
@@ -438,7 +415,6 @@ mod tests {
         assert!(toks.contains(&("const", Tok::Keyword)));
         assert!(toks.contains(&("1", Tok::Number)));
         assert!(toks.contains(&("</script", Tok::Tag)));
-        // "const" in normal page text stays plain.
         assert_eq!(toks.iter().filter(|(s, _)| *s == "const").count(), 1);
     }
 

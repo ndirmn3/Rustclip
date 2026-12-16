@@ -1,11 +1,3 @@
-//! Everything that talks to Windows directly (Win32 API).
-//!
-//! Two background threads:
-//! * hook thread  - a low-level keyboard hook that catches the shortcut (Win+V by default).
-//!   It must answer within ~1s or Windows silently removes it, so it only posts messages.
-//! * tray thread  - a hidden window that owns the tray icon, receives WM_CLIPBOARDUPDATE,
-//!   reads/saves clipboard content and writes items back to the clipboard.
-
 use crate::store::{self, Check, Content, Item, Shortcut, Store};
 use std::cell::Cell;
 use std::fs::File;
@@ -23,7 +15,9 @@ use windows_sys::Win32::System::DataExchange::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 use windows_sys::Win32::System::Registry::*;
-use windows_sys::Win32::System::Threading::{AttachThreadInput, CreateMutexW, GetCurrentThreadId};
+use windows_sys::Win32::System::Threading::{
+    AttachThreadInput, CreateMutexW, GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -35,17 +29,19 @@ static RECORDING: AtomicBool = AtomicBool::new(false);
 static JUST_SHOWN: AtomicBool = AtomicBool::new(false);
 static IGNORE_SEQ: AtomicU32 = AtomicU32::new(0);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
 static STORE: OnceLock<Arc<Mutex<Store>>> = OnceLock::new();
 static RECORDED: OnceLock<Mutex<Sender<Option<Shortcut>>>> = OnceLock::new();
 static CTX: OnceLock<eframe::egui::Context> = OnceLock::new();
 
-static CLOAKED: AtomicBool = AtomicBool::new(true); // our "hidden" state
-static PREV_FOREGROUND: AtomicIsize = AtomicIsize::new(0); // window to return to on hide
+static CLOAKED: AtomicBool = AtomicBool::new(true);
+static PREV_FOREGROUND: AtomicIsize = AtomicIsize::new(0);
 
 const WM_APP_OPEN: u32 = WM_APP + 2;
 const TIMER_AUTO_CLEAR: usize = 1;
 const WM_APP_TRAY: u32 = WM_APP + 3;
 const WM_APP_COPY: u32 = WM_APP + 4;
+const WM_APP_REHOOK: u32 = WM_APP + 6;
 const MASK_KEY: u16 = 0xE8; // unassigned key, sent so Windows doesn't open Start after Win+<key>
 const TRAY_CLASS: &str = "RustclipTray";
 const THUMB_MAX: u32 = 400;
@@ -58,7 +54,7 @@ pub fn lock(store: &Mutex<Store>) -> MutexGuard<'_, Store> {
     store.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn repaint() {
+pub fn repaint() {
     if let Some(ctx) = CTX.get() {
         ctx.request_repaint();
     }
@@ -73,23 +69,18 @@ pub fn set_ui(ctx: eframe::egui::Context, hwnd: isize) {
     let _ = CTX.set(ctx);
     MAIN_HWND.store(hwnd, SeqCst);
     unsafe {
-        // Win11 rounded corners for our borderless window.
         let pref = DWMWCP_ROUND;
         DwmSetWindowAttribute(hwnd as HWND, DWMWA_WINDOW_CORNER_PREFERENCE as u32, &pref as *const _ as _, 4);
-        // "Hidden" means shown-but-cloaked from the start (see hide_main).
         cloak(hwnd as HWND, true);
         set_in_taskbar(hwnd as HWND, false);
         ShowWindow(hwnd as HWND, SW_SHOWNOACTIVATE);
     }
 }
 
-// ---------------------------------------------------------------- single instance
-
-/// Returns true if Rustclip is already running (and asks that copy to show itself).
 pub fn already_running(show: bool) -> bool {
     unsafe {
         // The handle is kept open for the life of the process on purpose.
-        CreateMutexW(null(), 0, wide("Local\\Rustclip.SingleInstance").as_ptr());
+        CreateMutexW(null(), 0, wide(if cfg!(debug_assertions) { "Local\\Rustclip.Dev" } else { "Local\\Rustclip.SingleInstance" }).as_ptr());
         if GetLastError() != ERROR_ALREADY_EXISTS {
             return false;
         }
@@ -101,8 +92,6 @@ pub fn already_running(show: bool) -> bool {
         true
     }
 }
-
-// ---------------------------------------------------------------- start with Windows
 
 pub fn set_run_at_login(on: bool) {
     if cfg!(debug_assertions) {
@@ -120,8 +109,6 @@ pub fn set_run_at_login(on: bool) {
         }
     }
 }
-
-// ---------------------------------------------------------------- show / hide
 
 pub fn is_hidden() -> bool {
     CLOAKED.load(SeqCst)
@@ -161,7 +148,6 @@ pub fn hide_main() {
         let had_focus = GetForegroundWindow() == h;
         cloak(h, true);
         if had_focus {
-            // A cloaked window keeps focus, so hand it back to the app you came from.
             let prev = PREV_FOREGROUND.load(SeqCst) as HWND;
             let back = if IsWindow(prev) != 0 && IsWindowVisible(prev) != 0 { prev } else { GetShellWindow() };
             SetForegroundWindow(back);
@@ -170,7 +156,6 @@ pub fn hide_main() {
     }
 }
 
-/// Show the window next to the mouse (like the Win+V panel) and focus it.
 pub fn show_main() {
     let h = MAIN_HWND.load(SeqCst) as HWND;
     if h.is_null() {
@@ -232,8 +217,6 @@ pub fn quit() -> ! {
     std::process::exit(0);
 }
 
-// ---------------------------------------------------------------- keyboard shortcut
-
 fn pack(s: Shortcut) -> u32 {
     s.vk as u32 | (s.win as u32) << 16 | (s.ctrl as u32) << 17 | (s.alt as u32) << 18 | (s.shift as u32) << 19
 }
@@ -244,6 +227,9 @@ pub fn set_shortcut(s: Shortcut) {
 
 pub fn set_recording(on: bool) {
     RECORDING.store(on, SeqCst);
+    if on {
+        unsafe { PostThreadMessageW(HOOK_THREAD.load(SeqCst), WM_APP_REHOOK, 0, 0) };
+    }
 }
 
 fn is_modifier(vk: u16) -> bool {
@@ -267,15 +253,12 @@ unsafe fn pressed_with(vk: u16) -> Shortcut {
     }
 }
 
-/// Releasing Win (or Alt) alone opens Start (or a menu bar). Tapping an unused key
-/// in between makes Windows treat it as a combo, like AutoHotkey does.
 unsafe fn mask_modifier_release(s: Shortcut) {
     if s.win || s.alt {
         tap_key(MASK_KEY);
     }
 }
 
-/// Press and release one key.
 unsafe fn tap_key(vk: u16) {
     let mut inputs: [INPUT; 2] = std::mem::zeroed();
     for (i, flags) in [0, KEYEVENTF_KEYUP].into_iter().enumerate() {
@@ -322,9 +305,21 @@ unsafe extern "system" fn hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESUL
 /// uiAccess="true" to its manifest, which lets accessibility-style tools see those keys.
 pub fn spawn_hook() {
     std::thread::spawn(|| unsafe {
-        SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), GetModuleHandleW(null()), 0);
+        HOOK_THREAD.store(GetCurrentThreadId(), SeqCst);
+        // Windows silently removes a low-level hook that answers too slowly (e.g. while the PC is
+        // busy), after which no shortcut works. Run it at top priority, and reinstall it every
+        // 10 minutes and whenever a new shortcut is being recorded.
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        let install = || SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), GetModuleHandleW(null()), 0);
+        let mut hook = install();
+        SetTimer(null_mut(), 0, 10 * 60 * 1000, None);
         let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {}
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if msg.message == WM_TIMER || msg.message == WM_APP_REHOOK {
+                UnhookWindowsHookEx(hook);
+                hook = install();
+            }
+        }
     });
 }
 
@@ -354,8 +349,6 @@ fn key_name(vk: u16) -> String {
     }
 }
 
-// ---------------------------------------------------------------- tray + clipboard thread
-
 pub fn spawn_tray() {
     std::thread::spawn(|| unsafe {
         let hinst = GetModuleHandleW(null());
@@ -370,9 +363,9 @@ pub fn spawn_tray() {
         TASKBAR_CREATED.store(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()), SeqCst);
         add_tray_icon(h);
         AddClipboardFormatListener(h);
-        capture(); // save what was copied while Rustclip wasn't running (the latest copy only)
+        capture();
         auto_clear();
-        SetTimer(h, TIMER_AUTO_CLEAR, 60 * 60 * 1000, None); // re-check every hour
+        SetTimer(h, TIMER_AUTO_CLEAR, 60 * 60 * 1000, None);
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
@@ -384,7 +377,7 @@ pub fn spawn_tray() {
 unsafe extern "system" fn tray_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_CLIPBOARDUPDATE => capture(),
-        WM_APP_OPEN => show_main(), // always opens and brings to front
+        WM_APP_OPEN => show_main(),
         WM_TIMER if wp == TIMER_AUTO_CLEAR => auto_clear(),
         WM_APP_COPY => copy_item(wp as u64),
         WM_APP_TRAY => match lp as u32 {
@@ -397,13 +390,12 @@ unsafe extern "system" fn tray_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             2 => quit(),
             _ => {}
         },
-        m if m != 0 && m == TASKBAR_CREATED.load(SeqCst) => add_tray_icon(h), // Explorer restarted
+        m if m != 0 && m == TASKBAR_CREATED.load(SeqCst) => add_tray_icon(h),
         _ => return DefWindowProcW(h, msg, wp, lp),
     }
     0
 }
 
-/// Deletes clips older than the "Clear history automatically" setting.
 fn auto_clear() {
     if let Some(store) = STORE.get() {
         if lock(store).prune(chrono::Local::now().timestamp()) > 0 {
@@ -421,7 +413,7 @@ unsafe fn tray_data(h: HWND) -> NOTIFYICONDATAW {
 }
 
 fn copy_wide(dst: &mut [u16], s: &str) {
-    let max = dst.len() - 1; // keep the final 0 terminator
+    let max = dst.len() - 1;
     for (d, c) in dst.iter_mut().zip(s.encode_utf16().take(max)) {
         *d = c;
     }
@@ -444,13 +436,12 @@ unsafe fn tray_menu(h: HWND) {
     AppendMenuW(m, MF_STRING, 2, wide("Quit").as_ptr());
     let mut pt = POINT { x: 0, y: 0 };
     GetCursorPos(&mut pt);
-    SetForegroundWindow(h); // required so the menu closes when you click elsewhere
+    SetForegroundWindow(h);
     TrackPopupMenu(m, TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, null());
     PostMessageW(h, WM_NULL, 0, 0);
     DestroyMenu(m);
 }
 
-/// Shows a Windows notification from the tray icon.
 fn notify(title: &str, text: &str) {
     unsafe {
         let h = TRAY_HWND.load(SeqCst) as HWND;
@@ -476,7 +467,7 @@ unsafe fn is_private() -> bool {
         return false;
     }
     if OpenClipboard(null_mut()) == 0 {
-        return true; // can't check, so play safe and skip it
+        return true;
     }
     let mut allowed = true;
     let data = GetClipboardData(can);
@@ -498,7 +489,6 @@ thread_local! {
     static LAST_WRITE: Cell<u64> = const { Cell::new(0) };
 }
 
-/// True if this content is our own write-back; any other content clears the marker.
 fn is_own_write(hash: u64) -> bool {
     let own = LAST_WRITE.get() == hash;
     if !own {
@@ -507,11 +497,10 @@ fn is_own_write(hash: u64) -> bool {
     own
 }
 
-/// Called on every clipboard change: save the new text or image.
 unsafe fn capture() {
     let seq = GetClipboardSequenceNumber();
     if seq == LAST_SEQ.get() || seq == IGNORE_SEQ.load(SeqCst) {
-        return; // repeat notification, or our own write-back
+        return;
     }
     LAST_SEQ.set(seq);
     let Some(store) = STORE.get() else { return };
@@ -521,8 +510,8 @@ unsafe fn capture() {
     let Ok(mut cb) = arboard::Clipboard::new() else { return };
     let now = chrono::Local::now().timestamp();
 
-    let full = |first: bool| {
-        if first {
+    let full = |notify_user: bool| {
+        if notify_user {
             let limit = lock(store).settings.limit;
             notify(
                 "Rustclip is full",
@@ -545,9 +534,9 @@ unsafe fn capture() {
                 let bytes = text.len() as u64;
                 s.insert(Item { id, hash, time: now, bytes, protected: false, content: Content::Text { text } });
             }
-            Check::Full { first } => {
+            Check::Full { notify } => {
                 drop(s);
-                full(first);
+                full(notify);
             }
             Check::Moved => {}
         }
@@ -564,33 +553,27 @@ unsafe fn capture() {
                     let s = lock(store);
                     (s.image_path(id), s.thumb_path(id))
                 };
-                // Encoding happens here, without holding the lock.
                 if let Some(bytes) = save_image(img.bytes.into_owned(), w, h, &full_path, &thumb_path) {
                     lock(store).insert(Item { id, hash, time: now, bytes, protected: false, content: Content::Image { width: w, height: h } });
                 }
             }
-            Check::Full { first } => full(first),
+            Check::Full { notify } => full(notify),
             Check::Moved => {}
         }
     }
     repaint();
 }
 
-/// Saves the full image (lossless PNG) and a small preview. Returns total bytes on disk.
-/// Storage savings: opaque images (most screenshots) drop the unused alpha channel and get a
-/// JPEG preview, which is ~10x smaller than a PNG one.
 fn save_image(rgba: Vec<u8>, w: u32, h: u32, full: &Path, thumb_base: &Path) -> Option<u64> {
     write_image(image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(w, h, rgba)?), full, thumb_base)
 }
 
-/// Writes the full image in the format of `full`'s extension (png / jpg / webp) plus its preview.
 fn write_image(img: image::DynamicImage, full: &Path, thumb_base: &Path) -> Option<u64> {
     use image::DynamicImage;
     let opaque = img.as_rgba8().map_or(!img.color().has_alpha(), |r| r.pixels().all(|p| p[3] == 255));
     let img = if opaque { DynamicImage::ImageRgb8(img.into_rgb8()) } else { img };
     match full.extension().and_then(|e| e.to_str()) {
         Some("jpg") => {
-            // JPEG has no transparency: put see-through parts on white instead of black.
             let rgb = if opaque { img.to_rgb8() } else { flatten_on_white(&img) };
             let file = BufWriter::new(File::create(full).ok()?);
             rgb.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(file, 90)).ok()?;
@@ -628,15 +611,13 @@ fn flatten_on_white(img: &image::DynamicImage) -> image::RgbImage {
 static SAVE_LOCK: Mutex<()> = Mutex::new(());
 static SAVE_GEN: AtomicU32 = AtomicU32::new(0);
 
-/// Saves an edited image (format = "png" / "jpg" / "webp") in the background, replacing the
-/// old files. Only the newest of several quick edits is written.
 pub fn save_edited(id: u64, img: image::DynamicImage, format: &'static str) {
     let gen = SAVE_GEN.fetch_add(1, SeqCst) + 1;
     std::thread::spawn(move || {
         let _one_at_a_time = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(store) = STORE.get() else { return };
         if SAVE_GEN.load(SeqCst) != gen {
-            return; // a newer edit is queued; it will save the final image
+            return;
         }
         let (images, thumb) = {
             let s = lock(store);
@@ -647,7 +628,6 @@ pub fn save_edited(id: u64, img: image::DynamicImage, format: &'static str) {
         for ext in store::IMAGE_EXTS.iter().filter(|e| **e != format) {
             let _ = std::fs::remove_file(images.join(format!("{id}.{ext}")));
         }
-        // Hash what copying it back will put on the clipboard (JPEG changes pixels slightly).
         let Ok(saved) = image::open(&full).map(|i| i.into_rgba8()) else { return };
         let (w, h) = saved.dimensions();
         let hash = store::hash(b'I', saved.as_raw()) ^ ((w as u64) << 32 | h as u64);
@@ -656,13 +636,10 @@ pub fn save_edited(id: u64, img: image::DynamicImage, format: &'static str) {
     });
 }
 
-/// True while an edited image is still being written.
 pub fn saving() -> bool {
     SAVE_LOCK.try_lock().is_err()
 }
 
-/// Opens a link in the default browser, a folder in File Explorer, or a file in its default app.
-/// Programs and scripts are only shown in File Explorer, never run.
 pub fn open(target: &str) {
     const RUNNABLE: [&str; 13] = ["exe", "bat", "cmd", "com", "ps1", "vbs", "vbe", "js", "jse", "wsf", "msi", "scr", "lnk"];
     let ext = Path::new(target).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
@@ -677,14 +654,31 @@ pub fn open(target: &str) {
     }
 }
 
+pub fn open_at_line(path: &Path, line: usize) {
+    let file = path.to_string_lossy().to_string();
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    let hr = unsafe { AssocQueryStringW(0, ASSOCSTR_EXECUTABLE, wide(".json").as_ptr(), wide("open").as_ptr(), buf.as_mut_ptr(), &mut len) };
+    let app = (hr == 0).then(|| std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len.saturating_sub(1) as usize])));
+    let name = app.as_ref().and_then(|a| a.file_name()).map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let args = match name.as_str() {
+        "code.exe" | "code - insiders.exe" | "vscodium.exe" | "cursor.exe" | "windsurf.exe" => vec!["-g".to_string(), format!("{file}:{line}")],
+        "notepad++.exe" => vec![format!("-n{line}"), file.clone()],
+        "sublime_text.exe" => vec![format!("{file}:{line}")],
+        "" => return drop(std::process::Command::new("notepad.exe").arg(&file).spawn()),
+        _ => return open(&file),
+    };
+    if let Some(app) = app {
+        let _ = std::process::Command::new(app).args(args).spawn();
+    }
+}
+
 fn write_png(img: &image::DynamicImage, path: &Path) -> Option<()> {
     use image::codecs::png::{CompressionType, FilterType, PngEncoder};
     let file = BufWriter::new(File::create(path).ok()?);
-    // Default compression: ~30% smaller than "fast"; runs on the clipboard thread, never the UI.
     img.write_with_encoder(PngEncoder::new_with_quality(file, CompressionType::Default, FilterType::Adaptive)).ok()
 }
 
-/// Ask the tray thread to put an item back on the clipboard.
 pub fn request_copy(id: u64) {
     unsafe { PostMessageW(TRAY_HWND.load(SeqCst) as HWND, WM_APP_COPY, id as usize, 0) };
 }

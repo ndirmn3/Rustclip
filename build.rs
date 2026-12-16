@@ -1,5 +1,3 @@
-// Runs before compiling: embeds the app icon (resource #1) and version info in the .exe.
-// The version info is what Task Manager and Settings > Installed apps show.
 fn main() {
     println!("cargo:rerun-if-changed=assets/rustclip.ico");
     let v = std::env::var("CARGO_PKG_VERSION").unwrap();
