@@ -2,12 +2,20 @@
 
 A fast clipboard manager for Windows 11, written in Rust. Press **Win + V** to open it.
 
-## Installing
+## Download
 
-Unzip `Rustclip-v<version>-windows-x64.zip` and double-click `install.cmd`. Rustclip installs
-for your Windows account only (no admin password), into `%LOCALAPPDATA%\Programs\Rustclip`,
-with Start menu and desktop shortcuts. To remove it: **Settings → Apps → Installed apps →
-Rustclip → Uninstall**. Uninstalling asks whether to also delete your saved history.
+Get the latest version from the **[Releases](../../releases/latest)** page (Windows 10/11, 64-bit):
+
+- **`Rustclip-v<version>-windows-x64.zip`** (recommended): unzip it and double-click
+  `install.cmd`. Rustclip installs for your Windows account only (no admin password), into
+  `%LOCALAPPDATA%\Programs\Rustclip`, with Start menu and desktop shortcuts. To remove it:
+  **Settings → Apps → Installed apps → Rustclip → Uninstall**. Uninstalling asks whether to
+  also delete your saved history.
+- **`Rustclip.exe`**: the app alone. Download it and double-click it to run Rustclip without
+  installing. It won't appear in Installed apps.
+
+Windows may show a "Windows protected your PC" warning because the app isn't signed: click
+**More info → Run anyway**.
 
 ## Using it
 
@@ -129,11 +137,6 @@ installer/        install.cmd / install.ps1 / uninstall.ps1 (per-user install, I
 - `Arc<Mutex<Store>>` — one `Store` shared safely between threads; `lock()` takes turns.
 - `unsafe` — calls into the Windows C API, where Rust can't check memory safety for us.
 - `#[derive(Serialize, Deserialize)]` — auto-generates JSON saving/loading (the `serde` crate).
-
-### Ideas to try next
-
-- Change a color at the top of `src/ui.rs` (e.g. `ACCENT`) and `cargo run`.
-- Auto-paste after picking an item (send Ctrl+V with `SendInput`, like `mask_modifier_release`).
 
 ## Known limits
 
