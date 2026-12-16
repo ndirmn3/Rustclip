@@ -259,7 +259,6 @@ impl eframe::App for App {
         let mut rec = self.recorded.try_iter().last();
         if self.recording {
             ctx.memory_mut(|m| m.surrender_focus(Id::new("search")));
-            // Backup for when Windows has dropped the keyboard hook: read the keys the window got.
             rec = rec.or_else(|| ctx.input(|i| i.events.iter().find_map(recorded_key)));
         }
         if let Some(rec) = rec {
@@ -557,7 +556,6 @@ fn kind_of(it: &Item) -> (&'static str, char, Color32) {
     }
 }
 
-/// A black-on-white QR code with the standard 4-module quiet zone, 8 pixels per module.
 fn qr_image(text: &str) -> Option<image::RgbaImage> {
     let code = qrcode::QrCode::new(text.as_bytes()).ok()?;
     let (n, dots) = (code.width(), code.to_colors());
@@ -692,7 +690,7 @@ impl App {
         }
         *budget -= 1;
         if self.thumbs.len() > MAX_THUMBS {
-            self.thumbs.clear(); // thumbnails reload lazily as rows scroll into view
+            self.thumbs.clear();
         }
         let tex = load_png(&s.thumb_path(id), 64).map(|img| ctx.load_texture(format!("t{id}"), img, TextureOptions::LINEAR));
         let out = tex.as_ref().map(|t| t.id());
@@ -1299,7 +1297,6 @@ impl App {
                     ui.painter().image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
                     let resp = ui.interact(r, Id::new(("preview-image", it.id)), Sense::click());
                     if resp.secondary_clicked() {
-                        // The pane shows a small preview: read the exact pixel from the full image.
                         self.picked = resp.interact_pointer_pos().and_then(|p| {
                             let img = image::open(s.image_path(it.id)).ok()?.into_rgb8();
                             let x = (((p.x - r.left()) / r.width()) * img.width() as f32).clamp(0.0, img.width() as f32 - 1.0) as u32;
@@ -1635,7 +1632,7 @@ mod tests {
         let img = qr_image("https://example.com").unwrap();
         assert_eq!(img.width(), img.height());
         assert_eq!(img.get_pixel(0, 0).0, [255, 255, 255, 255]);
-        assert_eq!(img.get_pixel(32, 32).0, [0, 0, 0, 255]); // top-left corner of the finder square
+        assert_eq!(img.get_pixel(32, 32).0, [0, 0, 0, 255]);
         assert!(qr_image(&"x".repeat(5000)).is_none());
     }
 }

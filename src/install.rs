@@ -84,7 +84,6 @@ pub fn busy() -> bool {
     BUSY.load(SeqCst)
 }
 
-/// The newer release found by the last check, if any.
 pub fn available() -> Option<String> {
     AVAILABLE.lock().ok()?.as_ref().map(|(tag, _)| tag.clone())
 }
@@ -151,7 +150,6 @@ pub fn spawn_updater(store: Arc<Mutex<Store>>) {
     });
 }
 
-/// Asks GitHub for the latest release. Returns (tag, download url) when it's newer than this copy.
 fn latest() -> Option<(String, String)> {
     set_status("Checking for updates…");
     let fail = |s: &str| {

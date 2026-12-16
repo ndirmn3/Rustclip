@@ -90,7 +90,6 @@ struct TextState {
     preview_err: Option<String>,
 }
 
-/// A WebView2 child window over the editor, showing the HTML.
 struct HtmlPreview {
     web: wry::WebView,
     _data: wry::WebContext, // must outlive the webview, so it's declared (and dropped) after it
@@ -115,7 +114,6 @@ fn physical(ctx: &egui::Context, r: Rect) -> wry::Rect {
 }
 
 impl HtmlPreview {
-    // WebView2 takes at most ~2 MB of HTML this way.
     fn open(ctx: &egui::Context, html: &str, rect: Rect) -> Result<HtmlPreview, String> {
         let mut data = wry::WebContext::new(Some(std::env::temp_dir().join("Rustclip-WebView2")));
         let web = wry::WebViewBuilder::new_with_web_context(&mut data)
@@ -154,7 +152,6 @@ enum Tool {
 }
 
 impl Tool {
-    /// Line width in screen points, so it looks the same however much the image is zoomed.
     fn width(self) -> f32 {
         match self {
             Tool::Marker => 8.0,
@@ -196,7 +193,6 @@ fn parse_hex(s: &str) -> Option<Color32> {
     u32::from_str_radix(&s, 16).ok().map(rgb)
 }
 
-/// Paints a stroke (points in image pixels) onto a copy of `img`, with smooth edges.
 fn draw_stroke(img: &image::DynamicImage, pts: &[egui::Pos2], radius: f32, color: Color32, opacity: f32) -> image::DynamicImage {
     let mut out = img.to_rgba8();
     let (w, h) = out.dimensions();
@@ -248,7 +244,6 @@ fn draw_stroke(img: &image::DynamicImage, pts: &[egui::Pos2], radius: f32, color
     }
 }
 
-/// Paints a line number left of the first row of every line of `galley` (drawn at `origin`).
 fn paint_line_numbers(ui: &Ui, galley: &Galley, origin: egui::Pos2, left_x: f32, size: f32) {
     let clip = ui.clip_rect();
     let mut line = 1;
@@ -265,7 +260,6 @@ fn paint_line_numbers(ui: &Ui, galley: &Galley, origin: egui::Pos2, left_x: f32,
     }
 }
 
-/// Room for the line numbers of `text` plus a gap before the text, in points.
 fn gutter_width(ui: &Ui, text: &str, size: f32) -> f32 {
     let digits = (text.matches('\n').count() + 1).to_string().len();
     let digit = ui.fonts(|f| f.glyph_width(&FontId::monospace(size), '0'));
@@ -530,6 +524,7 @@ impl TextState {
         let mut rr = ui.new_child(UiBuilder::new().max_rect(rep_row).layout(Layout::left_to_right(Align::Center)));
         rr.add_space(22.0);
         search_box(&mut rr, &mut self.replace, "Replace with", "editor-replace", 320.0);
+        rr.add_space(10.0);
         if button_if(&mut rr, "Replace all", self.matches > 0) {
             let (t, n) = text::replace_all(&self.text, &self.find, &self.replace);
             self.text = t;
@@ -570,7 +565,6 @@ impl TextState {
                 None => {}
             }
             if let Some(p) = &self.preview {
-                // Clicking back into Rustclip must take keyboard focus back from the webview.
                 if ui.input(|i| i.pointer.any_pressed()) {
                     let _ = p.web.focus_parent();
                 }
@@ -616,7 +610,7 @@ impl TextState {
                 .margin(egui::Margin { left: gutter as i8, ..Default::default() })
                 .layouter(&mut layouter)
                 .show(ui);
-            paint_line_numbers(ui, &out.galley, out.galley_pos, out.response.rect.left(), 12.5);
+            paint_line_numbers(ui, &out.galley, out.galley_pos, out.response.rect.left() - gutter, 12.5);
             let resp = out.response;
             changed = resp.changed();
             if std::mem::take(focus) {
@@ -745,7 +739,6 @@ impl ImageState {
         self.canvas(ui, id, row2);
     }
 
-    /// The image itself: right-click for its color, drag to draw or crop.
     fn canvas(&mut self, ui: &mut Ui, id: u64, row2: Rect) {
         let full = ui.max_rect();
         let (w0, h0) = (self.img.width() as f64, self.img.height() as f64);

@@ -3,7 +3,6 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// A keyboard shortcut: modifier keys + one Windows virtual-key code.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Shortcut {
     pub win: bool,
@@ -127,7 +126,6 @@ impl Store {
         let _ = fs::create_dir_all(dir.join("images"));
         let history = dir.join("history.json");
         let mut items: Vec<Item> = read_json(&history).unwrap_or_default();
-        // Older versions wrote it on one line; one clip per block lets "Open File" jump to a clip.
         if !items.is_empty() && fs::read(&history).is_ok_and(|d| !d.contains(&b'\n')) {
             write_json(&history, &items);
         }
@@ -200,7 +198,6 @@ impl Store {
             }
         }
         if self.is_full() {
-            // Apps often announce one copy twice: notify once per copy, but again for every new copy.
             let notify = self.last_full.0 != hash || now - self.last_full.1 > 2;
             self.last_full = (hash, now);
             return Check::Full { notify };
