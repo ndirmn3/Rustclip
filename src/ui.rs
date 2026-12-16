@@ -91,6 +91,7 @@ const I_UPDATE: char = '\u{E895}';
 const I_FOLDER: char = '\u{E8B7}';
 const I_QUIT: char = '\u{E711}';
 const I_THEME: char = '\u{E790}';
+const I_OPEN_FILE: char = '\u{E8E5}';
 const I_RESET: char = '\u{E72C}';
 const I_LOCK: char = '\u{E72E}';
 const I_CLEAR_AUTO: char = '\u{E823}';
@@ -1237,6 +1238,9 @@ impl App {
             if btn(ui, editor::I_OPEN_PATH, "Open") {
                 win::open(p);
             }
+        }
+        if (it.is_link() || it.text().is_none()) && btn(ui, I_OPEN_FILE, "Open File") {
+            open_file(s, it.id);
         }
         y += 22.0;
         let meta = match &it.content {
