@@ -1,0 +1,582 @@
+//! Everything that talks to Windows directly (Win32 API).
+//!
+//! Two background threads:
+//! * hook thread  - a low-level keyboard hook that catches the shortcut (Win+V by default).
+//!   It must answer within ~1s or Windows silently removes it, so it only posts messages.
+//! * tray thread  - a hidden window that owns the tray icon, receives WM_CLIPBOARDUPDATE,
+//!   reads/saves clipboard content and writes items back to the clipboard.
+
+use crate::store::{self, Check, Content, Item, Shortcut, Store};
+use std::cell::Cell;
+use std::fs::File;
+use std::io::BufWriter;
+use std::path::Path;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering::SeqCst};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Dwm::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::DataExchange::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+use windows_sys::Win32::System::Registry::*;
+use windows_sys::Win32::System::Threading::{AttachThreadInput, CreateMutexW, GetCurrentThreadId};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::Shell::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+static SHORTCUT: AtomicU32 = AtomicU32::new(0);
+static HOTKEY_HELD: AtomicBool = AtomicBool::new(false);
+static RECORDING: AtomicBool = AtomicBool::new(false);
+static JUST_SHOWN: AtomicBool = AtomicBool::new(false);
+static IGNORE_SEQ: AtomicU32 = AtomicU32::new(0);
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+static STORE: OnceLock<Arc<Mutex<Store>>> = OnceLock::new();
+static RECORDED: OnceLock<Mutex<Sender<Option<Shortcut>>>> = OnceLock::new();
+static CTX: OnceLock<eframe::egui::Context> = OnceLock::new();
+
+const WM_APP_TOGGLE: u32 = WM_APP + 1;
+const WM_APP_OPEN: u32 = WM_APP + 2;
+const WM_APP_TRAY: u32 = WM_APP + 3;
+const WM_APP_COPY: u32 = WM_APP + 4;
+const MASK_KEY: u16 = 0xE8; // unassigned key, sent so Windows doesn't open Start after Win+<key>
+const TRAY_CLASS: &str = "RustclipTray";
+const THUMB_MAX: u32 = 400;
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+pub fn lock(store: &Mutex<Store>) -> MutexGuard<'_, Store> {
+    store.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn repaint() {
+    if let Some(ctx) = CTX.get() {
+        ctx.request_repaint();
+    }
+}
+
+pub fn init(store: Arc<Mutex<Store>>, recorded: Sender<Option<Shortcut>>) {
+    let _ = STORE.set(store);
+    let _ = RECORDED.set(Mutex::new(recorded));
+}
+
+pub fn set_ui(ctx: eframe::egui::Context, hwnd: isize) {
+    let _ = CTX.set(ctx);
+    MAIN_HWND.store(hwnd, SeqCst);
+    unsafe {
+        // Win11 rounded corners for our borderless window.
+        let pref = DWMWCP_ROUND;
+        DwmSetWindowAttribute(hwnd as HWND, DWMWA_WINDOW_CORNER_PREFERENCE as u32, &pref as *const _ as _, 4);
+    }
+}
+
+// ---------------------------------------------------------------- single instance
+
+/// Returns true if Rustclip is already running (and asks that copy to show itself).
+pub fn already_running(show: bool) -> bool {
+    unsafe {
+        // The handle is kept open for the life of the process on purpose.
+        CreateMutexW(null(), 0, wide("Local\\Rustclip.SingleInstance").as_ptr());
+        if GetLastError() != ERROR_ALREADY_EXISTS {
+            return false;
+        }
+        let h = FindWindowW(wide(TRAY_CLASS).as_ptr(), null());
+        if show && !h.is_null() {
+            AllowSetForegroundWindow(ASFW_ANY);
+            PostMessageW(h, WM_APP_OPEN, 0, 0);
+        }
+        true
+    }
+}
+
+// ---------------------------------------------------------------- start with Windows
+
+pub fn set_run_at_login(on: bool) {
+    if cfg!(debug_assertions) {
+        return; // never register a dev build to run at login
+    }
+    let key = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+    let name = wide("Rustclip");
+    unsafe {
+        if on {
+            let Ok(exe) = std::env::current_exe() else { return };
+            let value = wide(&format!("\"{}\" --background", exe.display()));
+            RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), REG_SZ, value.as_ptr() as _, (value.len() * 2) as u32);
+        } else {
+            RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr());
+        }
+    }
+}
+
+// ---------------------------------------------------------------- show / hide
+
+pub fn take_just_shown() -> bool {
+    JUST_SHOWN.swap(false, SeqCst)
+}
+
+pub fn hide_main() {
+    unsafe { ShowWindow(MAIN_HWND.load(SeqCst) as HWND, SW_HIDE) };
+}
+
+pub fn minimize_main() {
+    unsafe { ShowWindow(MAIN_HWND.load(SeqCst) as HWND, SW_MINIMIZE) };
+}
+
+/// Show the window next to the mouse (like the Win+V panel) and focus it.
+pub fn show_main() {
+    let h = MAIN_HWND.load(SeqCst) as HWND;
+    if h.is_null() {
+        return;
+    }
+    unsafe {
+        if IsWindowVisible(h) == 0 && IsZoomed(h) == 0 {
+            let mut pt = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut pt);
+            let mut r: RECT = std::mem::zeroed();
+            GetWindowRect(h, &mut r);
+            let (w, ht) = (r.right - r.left, r.bottom - r.top);
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = size_of::<MONITORINFO>() as u32;
+            GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut mi);
+            let wa = mi.rcWork;
+            let x = (pt.x - w / 2).clamp(wa.left, (wa.right - w).max(wa.left));
+            let y = (pt.y - 24).clamp(wa.top, (wa.bottom - ht).max(wa.top));
+            SetWindowPos(h, null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        ShowWindow(h, if IsIconic(h) != 0 { SW_RESTORE } else { SW_SHOW });
+        // Windows only lets the app you're using change focus. Briefly joining its input
+        // queue lets us take focus, so Win+V opens Rustclip in front, ready to type.
+        let fg_thread = GetWindowThreadProcessId(GetForegroundWindow(), null_mut());
+        let me = GetCurrentThreadId();
+        let attached = fg_thread != 0 && fg_thread != me && AttachThreadInput(me, fg_thread, 1) != 0;
+        BringWindowToTop(h);
+        SetForegroundWindow(h);
+        if attached {
+            AttachThreadInput(me, fg_thread, 0);
+        }
+        if GetForegroundWindow() != h {
+            // Last resort: a key event of our own counts as "recent input", which Windows
+            // accepts as permission to take focus.
+            tap_key(VK_MENU);
+            SetForegroundWindow(h);
+        }
+    }
+    JUST_SHOWN.store(true, SeqCst);
+    repaint();
+}
+
+unsafe fn toggle_main() {
+    let h = MAIN_HWND.load(SeqCst) as HWND;
+    if IsWindowVisible(h) != 0 && IsIconic(h) == 0 && GetForegroundWindow() == h {
+        hide_main();
+    } else {
+        show_main();
+    }
+}
+
+pub fn quit() -> ! {
+    unsafe {
+        let h = TRAY_HWND.load(SeqCst) as HWND;
+        if !h.is_null() {
+            Shell_NotifyIconW(NIM_DELETE, &tray_data(h));
+        }
+    }
+    std::process::exit(0);
+}
+
+// ---------------------------------------------------------------- keyboard shortcut
+
+fn pack(s: Shortcut) -> u32 {
+    s.vk as u32 | (s.win as u32) << 16 | (s.ctrl as u32) << 17 | (s.alt as u32) << 18 | (s.shift as u32) << 19
+}
+
+pub fn set_shortcut(s: Shortcut) {
+    SHORTCUT.store(pack(s), SeqCst);
+}
+
+pub fn set_recording(on: bool) {
+    RECORDING.store(on, SeqCst);
+}
+
+fn is_modifier(vk: u16) -> bool {
+    matches!(
+        vk,
+        VK_LWIN | VK_RWIN | VK_CONTROL | VK_LCONTROL | VK_RCONTROL | VK_MENU | VK_LMENU | VK_RMENU | VK_SHIFT | VK_LSHIFT | VK_RSHIFT
+    )
+}
+
+unsafe fn held(vk: u16) -> bool {
+    GetAsyncKeyState(vk as i32) < 0
+}
+
+unsafe fn pressed_with(vk: u16) -> Shortcut {
+    Shortcut {
+        win: held(VK_LWIN) || held(VK_RWIN),
+        ctrl: held(VK_CONTROL),
+        alt: held(VK_MENU),
+        shift: held(VK_SHIFT),
+        vk,
+    }
+}
+
+/// Releasing Win (or Alt) alone opens Start (or a menu bar). Tapping an unused key
+/// in between makes Windows treat it as a combo, like AutoHotkey does.
+unsafe fn mask_modifier_release(s: Shortcut) {
+    if s.win || s.alt {
+        tap_key(MASK_KEY);
+    }
+}
+
+/// Press and release one key.
+unsafe fn tap_key(vk: u16) {
+    let mut inputs: [INPUT; 2] = std::mem::zeroed();
+    for (i, flags) in [0, KEYEVENTF_KEYUP].into_iter().enumerate() {
+        inputs[i].r#type = INPUT_KEYBOARD;
+        inputs[i].Anonymous.ki.wVk = vk;
+        inputs[i].Anonymous.ki.dwFlags = flags;
+    }
+    SendInput(2, inputs.as_ptr(), size_of::<INPUT>() as i32);
+}
+
+unsafe extern "system" fn hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        let vk = (*(lp as *const KBDLLHOOKSTRUCT)).vkCode as u16;
+        let down = wp == WM_KEYDOWN as usize || wp == WM_SYSKEYDOWN as usize;
+        let target = SHORTCUT.load(SeqCst);
+        if !down && vk as u32 == target & 0xFFFF {
+            HOTKEY_HELD.store(false, SeqCst);
+        }
+        if down && vk != MASK_KEY && !is_modifier(vk) {
+            let s = pressed_with(vk);
+            let any_mod = s.win || s.ctrl || s.alt || s.shift;
+            if RECORDING.load(SeqCst) {
+                if any_mod || vk == VK_ESCAPE {
+                    RECORDING.store(false, SeqCst);
+                    mask_modifier_release(s);
+                    if let Some(tx) = RECORDED.get() {
+                        let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(any_mod.then_some(s));
+                    }
+                    repaint();
+                    return 1; // swallow it so Windows doesn't act on it
+                }
+            } else if any_mod && pack(s) == target {
+                mask_modifier_release(s);
+                // Holding the keys auto-repeats; only toggle on the first press.
+                if !HOTKEY_HELD.swap(true, SeqCst) {
+                    PostMessageW(TRAY_HWND.load(SeqCst) as HWND, WM_APP_TOGGLE, 0, 0);
+                }
+                return 1;
+            }
+        }
+    }
+    CallNextHookEx(null_mut(), code, wp, lp)
+}
+
+/// shortcut: low-level hooks don't see keys while an app running as administrator is focused;
+/// Rustclip would need to run elevated too to catch Win+V there.
+pub fn spawn_hook() {
+    std::thread::spawn(|| unsafe {
+        SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), GetModuleHandleW(null()), 0);
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {}
+    });
+}
+
+pub fn shortcut_keys(s: Shortcut) -> Vec<String> {
+    let mut keys: Vec<String> = [(s.win, "Win"), (s.ctrl, "Ctrl"), (s.alt, "Alt"), (s.shift, "Shift")]
+        .iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, n)| n.to_string())
+        .collect();
+    keys.push(key_name(s.vk));
+    keys
+}
+
+fn key_name(vk: u16) -> String {
+    match vk {
+        0x30..=0x39 | 0x41..=0x5A => (vk as u8 as char).to_string(),
+        0x70..=0x87 => format!("F{}", vk - 0x6F),
+        _ => unsafe {
+            let mut scan = MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as i32;
+            if matches!(vk, VK_INSERT | VK_DELETE | VK_HOME | VK_END | VK_PRIOR | VK_NEXT | VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN) {
+                scan |= 0x100; // extended key, otherwise Windows names them after the numpad
+            }
+            let mut buf = [0u16; 32];
+            let n = GetKeyNameTextW(scan << 16, buf.as_mut_ptr(), 32);
+            if n > 0 { String::from_utf16_lossy(&buf[..n as usize]) } else { format!("Key {vk}") }
+        },
+    }
+}
+
+// ---------------------------------------------------------------- tray + clipboard thread
+
+pub fn spawn_tray() {
+    std::thread::spawn(|| unsafe {
+        let hinst = GetModuleHandleW(null());
+        let class = wide(TRAY_CLASS);
+        let mut wc: WNDCLASSW = std::mem::zeroed();
+        wc.lpfnWndProc = Some(tray_proc);
+        wc.hInstance = hinst;
+        wc.lpszClassName = class.as_ptr();
+        RegisterClassW(&wc);
+        let h = CreateWindowExW(0, class.as_ptr(), class.as_ptr(), 0, 0, 0, 0, 0, null_mut(), null_mut(), hinst, null());
+        TRAY_HWND.store(h as isize, SeqCst);
+        TASKBAR_CREATED.store(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()), SeqCst);
+        add_tray_icon(h);
+        AddClipboardFormatListener(h);
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    });
+}
+
+unsafe extern "system" fn tray_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_CLIPBOARDUPDATE => capture(),
+        WM_APP_TOGGLE => toggle_main(),
+        WM_APP_OPEN => show_main(),
+        WM_APP_COPY => copy_item(wp as u64),
+        WM_APP_TRAY => match lp as u32 {
+            WM_LBUTTONUP => show_main(),
+            WM_RBUTTONUP => tray_menu(h),
+            _ => {}
+        },
+        WM_COMMAND => match wp & 0xFFFF {
+            1 => show_main(),
+            2 => quit(),
+            _ => {}
+        },
+        m if m != 0 && m == TASKBAR_CREATED.load(SeqCst) => add_tray_icon(h), // Explorer restarted
+        _ => return DefWindowProcW(h, msg, wp, lp),
+    }
+    0
+}
+
+unsafe fn tray_data(h: HWND) -> NOTIFYICONDATAW {
+    let mut n: NOTIFYICONDATAW = std::mem::zeroed();
+    n.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    n.hWnd = h;
+    n.uID = 1;
+    n
+}
+
+fn copy_wide(dst: &mut [u16], s: &str) {
+    let max = dst.len() - 1; // keep the final 0 terminator
+    for (d, c) in dst.iter_mut().zip(s.encode_utf16().take(max)) {
+        *d = c;
+    }
+}
+
+unsafe fn add_tray_icon(h: HWND) {
+    let mut n = tray_data(h);
+    n.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    n.uCallbackMessage = WM_APP_TRAY;
+    let size = GetSystemMetrics(SM_CXSMICON);
+    n.hIcon = LoadImageW(GetModuleHandleW(null()), 1 as _, IMAGE_ICON, size, size, 0) as HICON;
+    copy_wide(&mut n.szTip, "Rustclip");
+    Shell_NotifyIconW(NIM_ADD, &n);
+}
+
+unsafe fn tray_menu(h: HWND) {
+    let m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, 1, wide("Open Rustclip").as_ptr());
+    AppendMenuW(m, MF_SEPARATOR, 0, null());
+    AppendMenuW(m, MF_STRING, 2, wide("Quit").as_ptr());
+    let mut pt = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut pt);
+    SetForegroundWindow(h); // required so the menu closes when you click elsewhere
+    TrackPopupMenu(m, TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, null());
+    PostMessageW(h, WM_NULL, 0, 0);
+    DestroyMenu(m);
+}
+
+/// Shows a Windows notification from the tray icon.
+fn notify(title: &str, text: &str) {
+    unsafe {
+        let h = TRAY_HWND.load(SeqCst) as HWND;
+        let mut n = tray_data(h);
+        n.uFlags = NIF_INFO;
+        n.dwInfoFlags = NIIF_WARNING;
+        copy_wide(&mut n.szInfoTitle, title);
+        copy_wide(&mut n.szInfo, text);
+        Shell_NotifyIconW(NIM_MODIFY, &n);
+    }
+}
+
+/// Password managers mark secrets with these formats; we must not save them.
+unsafe fn is_private() -> bool {
+    let fmt = |name: &str| RegisterClipboardFormatW(wide(name).as_ptr());
+    if IsClipboardFormatAvailable(fmt("ExcludeClipboardContentFromMonitorProcessing")) != 0
+        || IsClipboardFormatAvailable(fmt("Clipboard Viewer Ignore")) != 0
+    {
+        return true;
+    }
+    let can = fmt("CanIncludeInClipboardHistory");
+    if IsClipboardFormatAvailable(can) == 0 {
+        return false;
+    }
+    if OpenClipboard(null_mut()) == 0 {
+        return true; // can't check, so play safe and skip it
+    }
+    let mut allowed = true;
+    let data = GetClipboardData(can);
+    if !data.is_null() {
+        let p = GlobalLock(data) as *const u32;
+        if !p.is_null() {
+            allowed = *p != 0;
+            GlobalUnlock(data);
+        }
+    }
+    CloseClipboard();
+    !allowed
+}
+
+thread_local! {
+    static LAST_SEQ: Cell<u32> = const { Cell::new(0) };
+    // Hash of the item we last put back on the clipboard. Some apps re-render the clipboard
+    // after we write it (new sequence number, same content); this stops that being re-saved.
+    static LAST_WRITE: Cell<u64> = const { Cell::new(0) };
+}
+
+/// True if this content is our own write-back; any other content clears the marker.
+fn is_own_write(hash: u64) -> bool {
+    let own = LAST_WRITE.get() == hash;
+    if !own {
+        LAST_WRITE.set(0);
+    }
+    own
+}
+
+/// Called on every clipboard change: save the new text or image.
+unsafe fn capture() {
+    let seq = GetClipboardSequenceNumber();
+    if seq == LAST_SEQ.get() || seq == IGNORE_SEQ.load(SeqCst) {
+        return; // repeat notification, or our own write-back
+    }
+    LAST_SEQ.set(seq);
+    let Some(store) = STORE.get() else { return };
+    if is_private() {
+        return;
+    }
+    let Ok(mut cb) = arboard::Clipboard::new() else { return };
+    let now = chrono::Local::now().timestamp();
+
+    let full = |first: bool| {
+        if first {
+            let limit = lock(store).settings.limit;
+            notify(
+                "Rustclip is full",
+                &format!("History reached {limit} items, so new copies aren't being saved. Delete some items or raise the limit in Settings."),
+            );
+        }
+    };
+
+    if let Ok(text) = cb.get_text() {
+        if text.trim().is_empty() {
+            return;
+        }
+        let hash = store::hash(b'T', text.as_bytes());
+        if is_own_write(hash) {
+            return;
+        }
+        let mut s = lock(store);
+        match s.check(hash, now) {
+            Check::New(id) => {
+                let bytes = text.len() as u64;
+                s.insert(Item { id, hash, time: now, bytes, protected: false, content: Content::Text { text } });
+            }
+            Check::Full { first } => {
+                drop(s);
+                full(first);
+            }
+            Check::Moved => {}
+        }
+    } else if let Ok(img) = cb.get_image() {
+        let (w, h) = (img.width as u32, img.height as u32);
+        let hash = store::hash(b'I', &img.bytes) ^ ((w as u64) << 32 | h as u64);
+        if is_own_write(hash) {
+            return;
+        }
+        let check = lock(store).check(hash, now);
+        match check {
+            Check::New(id) => {
+                let (full_path, thumb_path) = {
+                    let s = lock(store);
+                    (s.image_path(id), s.thumb_path(id))
+                };
+                // Encoding happens here, without holding the lock.
+                if let Some(bytes) = save_image(img.bytes.into_owned(), w, h, &full_path, &thumb_path) {
+                    lock(store).insert(Item { id, hash, time: now, bytes, protected: false, content: Content::Image { width: w, height: h } });
+                }
+            }
+            Check::Full { first } => full(first),
+            Check::Moved => {}
+        }
+    }
+    repaint();
+}
+
+/// Saves the full image (lossless PNG) and a small preview. Returns total bytes on disk.
+/// Storage savings: opaque images (most screenshots) drop the unused alpha channel and get a
+/// JPEG preview, which is ~10x smaller than a PNG one.
+fn save_image(rgba: Vec<u8>, w: u32, h: u32, full: &Path, thumb_base: &Path) -> Option<u64> {
+    use image::DynamicImage;
+    let rgba = image::RgbaImage::from_raw(w, h, rgba)?;
+    let opaque = rgba.pixels().all(|p| p[3] == 255);
+    let img = if opaque { DynamicImage::ImageRgb8(DynamicImage::ImageRgba8(rgba).into_rgb8()) } else { DynamicImage::ImageRgba8(rgba) };
+    write_png(&img, full)?;
+
+    let small = if w.max(h) > THUMB_MAX { img.thumbnail(THUMB_MAX, THUMB_MAX) } else { img };
+    let thumb = thumb_base.with_extension(if opaque { "jpg" } else { "png" });
+    if opaque {
+        let file = BufWriter::new(File::create(&thumb).ok()?);
+        small.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(file, 85)).ok()?;
+    } else {
+        write_png(&small, &thumb)?;
+    }
+    let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+    Some(size(full) + size(&thumb))
+}
+
+fn write_png(img: &image::DynamicImage, path: &Path) -> Option<()> {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    let file = BufWriter::new(File::create(path).ok()?);
+    // Default compression: ~30% smaller than "fast"; runs on the clipboard thread, never the UI.
+    img.write_with_encoder(PngEncoder::new_with_quality(file, CompressionType::Default, FilterType::Adaptive)).ok()
+}
+
+/// Ask the tray thread to put an item back on the clipboard.
+pub fn request_copy(id: u64) {
+    unsafe { PostMessageW(TRAY_HWND.load(SeqCst) as HWND, WM_APP_COPY, id as usize, 0) };
+}
+
+unsafe fn copy_item(id: u64) {
+    let Some(store) = STORE.get() else { return };
+    let (content, hash, path) = {
+        let s = lock(store);
+        let Some(it) = s.items.iter().find(|i| i.id == id) else { return };
+        (it.content.clone(), it.hash, s.image_path(id))
+    };
+    let Ok(mut cb) = arboard::Clipboard::new() else { return };
+    let ok = match content {
+        Content::Text { text } => cb.set_text(text).is_ok(),
+        Content::Image { .. } => image::open(&path).map(|i| i.into_rgba8()).is_ok_and(|i| {
+            let (width, height) = (i.width() as usize, i.height() as usize);
+            cb.set_image(arboard::ImageData { width, height, bytes: i.into_raw().into() }).is_ok()
+        }),
+    };
+    if ok {
+        // Our own write triggers WM_CLIPBOARDUPDATE; remember it so it isn't saved again.
+        IGNORE_SEQ.store(GetClipboardSequenceNumber(), SeqCst);
+        LAST_WRITE.set(hash);
+    }
+}

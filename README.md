@@ -14,32 +14,54 @@ A fast clipboard manager for Windows 11, written in Rust. Press **Win + V** to o
 | Type right after opening, or **Ctrl+F** | search |
 | **↑ ↓** then **Enter** | pick an item with the keyboard (**Space** selects) |
 | **Esc** | clear search → clear selection → hide window |
-| Right-click a row | Copy / Select / Delete |
+| Right-click a row | Copy / Select / Protect / Delete |
+| Select → **Protect** | lock important clips: Delete and Clear history skip them (🔒) |
+
+The footer shows how many items are in the current view and how much disk space they use
+(and the same for your selection). The sidebar's **Storage** line shows the total.
 
 Closing the window only hides it: Rustclip keeps recording from the system tray
 (right-click the tray icon → **Quit** to stop it).
 
 Your history lives in `%LOCALAPPDATA%\Rustclip` (`history.json`, `settings.json`, `images\`).
+Images are saved as lossless PNG; previews of opaque images are small JPEGs.
+If Rustclip ever crashes, the reason is written to `crash.log` in that folder.
+
+## Project folders
+
+```
+Rustclip\
+  github\      the source code: this is the git repository you commit and push to GitHub
+  releases\    Rustclip.exe + a .zip, ready to upload on GitHub → Releases
+```
 
 ## Building it yourself
 
-You need Rust and the Visual Studio C++ Build Tools (already on this PC). Rust is installed
-per Windows account; if `cargo --version` says "not recognized" in your PowerShell, install it once:
-
-```powershell
-Invoke-WebRequest https://win.rustup.rs/x86_64 -OutFile $env:TEMP\rustup-init.exe; & $env:TEMP\rustup-init.exe -y
-```
-
-Then open a **new** PowerShell window in this folder:
+Rust (`cargo`) and the Visual Studio C++ Build Tools are installed for your account.
+Open a **new** PowerShell window in the `github` folder:
 
 ```powershell
 cargo run                    # build a debug version and start it (shows a console with errors)
 cargo test                   # run the tests in src/store.rs
-cargo build --release        # build the fast version: target\release\rustclip.exe
+.\release.ps1                # test, build the fast version, copy it to ..\releases, and start it
 ```
 
-The desktop shortcut points to `target\release\rustclip.exe`. **Quit Rustclip from the tray
-before `cargo build --release`**, otherwise Windows won't let cargo replace the running .exe.
+The desktop shortcut and "Start with Windows" run `releases\Rustclip.exe`, so `cargo run`
+never fights with the copy you use every day (quit it from the tray first: only one
+Rustclip runs at a time).
+
+### Publishing to GitHub
+
+```powershell
+git add -A
+git commit -m "Describe what you changed"
+git push
+```
+
+(First time only: create an empty repository on github.com, then
+`git remote add origin https://github.com/<you>/rustclip.git` and `git push -u origin main`.)
+To publish a release: GitHub → your repo → **Releases → Draft a new release**, and drag in
+the files from the `releases` folder.
 
 ## How the code is organized
 

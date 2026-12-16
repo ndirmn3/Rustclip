@@ -1,0 +1,36 @@
+[package]
+name = "rustclip"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+eframe = "=0.31.1"                 # window + UI (egui)
+raw-window-handle = "0.6"          # get the Win32 window handle from eframe
+arboard = "3"                      # read/write clipboard text and images
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+embed-resource = "3"               # puts the icon inside rustclip.exe
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
