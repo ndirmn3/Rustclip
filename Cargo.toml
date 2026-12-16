@@ -1,11 +1,12 @@
 [package]
 name = "rustclip"
-version = "0.6.2"
+version = "0.6.3"
 edition = "2021"
 
 [dependencies]
 eframe = "=0.31.1"                 # window + UI (egui)
 raw-window-handle = "0.6"          # get the Win32 window handle from eframe
+wry = "0.58"                       # HTML preview (WebView2, built into Windows)
 arboard = "3"                      # read/write clipboard text and images
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 serde = { version = "1", features = ["derive"] }

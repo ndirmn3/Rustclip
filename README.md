@@ -58,6 +58,10 @@ guess from the text and is shown next to the character count.
 
 CSS and JavaScript inside HTML `<style>` and `<script>` blocks get their own colors too.
 
+For HTML, the editor has an **HTML preview** switch: the text slides left and the page appears
+on the right, shown by Microsoft Edge WebView2 (built into Windows 10 and 11). The ▶ button
+next to it reloads the preview with your latest edits.
+
 The footer shows how many items are in the current view and how much disk space they use
 (and the same for your selection). The sidebar's **Storage** line shows the total.
 
@@ -100,10 +104,13 @@ If Rustclip ever crashes, the reason is written to `crash.log` in that folder.
 - Clips are stored **unencrypted**. Anything you copy is saved, including passwords you copy by
   hand (secrets copied from password managers that mark them as private are skipped). Delete
   clips you don't want kept, or use **Clear history automatically**.
-- The only internet connection is **Automatic updates**: once a day it asks
+- The **HTML preview** in the editor works like a web page: if the HTML links to pictures,
+  fonts or scripts on the internet, the preview loads them (and runs the page's JavaScript).
+  It can't open new windows or download files, and it's only shown while you have it on.
+- Rustclip's own internet connection is **Automatic updates**: once a day it asks
   `api.github.com` for the latest release and, when there's a new one, downloads it from
   `github.com`. GitHub sees your IP address and the Rustclip version, like any download. Turn
-  it off in Settings to make Rustclip never connect to the internet.
+  it off in Settings, and keep the HTML preview off, to make Rustclip never connect to the internet.
 
 Rustclip is free software under the [MIT License](LICENSE): it comes as is, without warranty.
 

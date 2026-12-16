@@ -5,6 +5,7 @@ use eframe::egui::Galley;
 use std::ops::Range;
 
 const I_EDIT: char = '\u{E70F}';
+const I_RUN: char = '\u{E768}';
 pub(super) const I_OPEN_LINK: char = '\u{E8A7}';
 pub(super) const I_OPEN_PATH: char = '\u{E838}';
 const I_ROTATE: char = '\u{E7AD}';
@@ -82,6 +83,48 @@ struct TextState {
     focus: bool,
     msg: String,
     cache: Option<(u64, Arc<Galley>)>,
+    show_preview: bool,
+    preview: Option<HtmlPreview>,
+    preview_err: Option<String>,
+}
+
+/// A WebView2 child window over the editor, showing the HTML.
+struct HtmlPreview {
+    web: wry::WebView,
+    _data: wry::WebContext, // must outlive the webview, so it's declared (and dropped) after it
+    rect: Rect,
+}
+
+struct Parent(isize);
+
+impl raw_window_handle::HasWindowHandle for Parent {
+    fn window_handle(&self) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
+        let h = std::num::NonZeroIsize::new(self.0).ok_or(raw_window_handle::HandleError::Unavailable)?;
+        Ok(unsafe { raw_window_handle::WindowHandle::borrow_raw(raw_window_handle::Win32WindowHandle::new(h).into()) })
+    }
+}
+
+fn physical(ctx: &egui::Context, r: Rect) -> wry::Rect {
+    let p = ctx.pixels_per_point();
+    wry::Rect {
+        position: wry::dpi::PhysicalPosition::new((r.left() * p).round() as i32, (r.top() * p).round() as i32).into(),
+        size: wry::dpi::PhysicalSize::new((r.width() * p).round().max(1.0) as u32, (r.height() * p).round().max(1.0) as u32).into(),
+    }
+}
+
+impl HtmlPreview {
+    // shortcut: WebView2 shows at most ~2 MB of HTML this way; load from a temp file if bigger pages matter.
+    fn open(ctx: &egui::Context, html: &str, rect: Rect) -> Result<HtmlPreview, String> {
+        let mut data = wry::WebContext::new(Some(std::env::temp_dir().join("Rustclip-WebView2")));
+        let web = wry::WebViewBuilder::new_with_web_context(&mut data)
+            .with_html(html)
+            .with_bounds(physical(ctx, rect))
+            .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+            .with_download_started_handler(|_, _| false)
+            .build_as_child(&Parent(win::main_hwnd()))
+            .map_err(|e| e.to_string())?;
+        Ok(HtmlPreview { web, _data: data, rect })
+    }
 }
 
 struct ImageState {
@@ -111,6 +154,9 @@ impl Editor {
                     focus: true,
                     msg: String::new(),
                     cache: None,
+                    show_preview: false,
+                    preview: None,
+                    preview_err: None,
                 };
                 st.analyze();
                 Kind::Text(st)
@@ -296,6 +342,22 @@ impl TextState {
                 self.changed(now - SAVE_DELAY);
             }
         }
+        if self.lang != Some(Lang::Html) {
+            self.show_preview = false;
+        } else {
+            let mut rt = ui.new_child(UiBuilder::new().max_rect(row).layout(Layout::right_to_left(Align::Center)));
+            if self.preview.is_some() {
+                let (rr, _) = rt.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
+                if icon_button(&mut rt, rr, I_RUN, "Run (reload the preview)").clicked() {
+                    if let Some(p) = &self.preview {
+                        let _ = p.web.load_html(&self.text);
+                    }
+                }
+                rt.add_space(6.0);
+            }
+            toggle(&mut rt, &mut self.show_preview);
+            rt.label(egui::RichText::new("HTML preview").font(font(13.5)).color(TEXT()));
+        }
 
         let find_row = Rect::from_min_size(pos2(full.left(), row.bottom() + 10.0), vec2(full.width(), 30.0));
         let mut f = ui.new_child(UiBuilder::new().max_rect(find_row).layout(Layout::left_to_right(Align::Center)));
@@ -325,7 +387,42 @@ impl TextState {
             self.changed(now - SAVE_DELAY);
         }
 
-        let body = Rect::from_min_max(pos2(full.left(), rep_row.bottom() + 12.0), full.max);
+        let area = Rect::from_min_max(pos2(full.left(), rep_row.bottom() + 12.0), full.max);
+        let t = ui.ctx().animate_bool_with_time(Id::new("html-preview-slide"), self.show_preview, 0.25);
+        let split = area.left() + area.width() * (1.0 - 0.5 * t);
+        let body = Rect::from_min_max(area.min, pos2(split - 6.0 * t, area.bottom()));
+        let pane = Rect::from_min_max(pos2(split + 6.0 * t, area.top()), area.max);
+        if t > 0.0 {
+            ui.painter().rect(pane, 6, PAPER(), Stroke::new(1.0_f32, BORDER()), StrokeKind::Inside);
+        }
+        if self.show_preview {
+            let inner = pane.shrink(1.0);
+            match &mut self.preview {
+                Some(p) if p.rect != inner => {
+                    let _ = p.web.set_bounds(physical(ui.ctx(), inner));
+                    p.rect = inner;
+                }
+                Some(_) => {}
+                None if self.preview_err.is_none() => match HtmlPreview::open(ui.ctx(), &self.text, inner) {
+                    Ok(p) => self.preview = Some(p),
+                    Err(e) => self.preview_err = Some(e),
+                },
+                None => {}
+            }
+            if let Some(p) = &self.preview {
+                // Clicking back into Rustclip must take keyboard focus back from the webview.
+                if ui.input(|i| i.pointer.any_pressed()) {
+                    let _ = p.web.focus_parent();
+                }
+            }
+            if let Some(e) = &self.preview_err {
+                let msg = format!("Couldn't start the preview: {e}");
+                text_fit(ui, pos2(pane.left() + 14.0, pane.top() + 20.0), &msg, font(13.0), SUBTLE(), pane.width() - 28.0);
+            }
+        } else {
+            self.preview = None;
+            self.preview_err = None;
+        }
         ui.painter().rect(body, 6, PAPER(), Stroke::new(1.0_f32, BORDER()), StrokeKind::Inside);
         let mut inner = ui.new_child(UiBuilder::new().max_rect(body.shrink(10.0)));
         let font_id = if self.lang.is_some() { FontId::monospace(13.5) } else { font(14.0) };

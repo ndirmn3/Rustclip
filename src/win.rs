@@ -139,6 +139,10 @@ unsafe fn set_in_taskbar(h: HWND, on: bool) {
 
 /// Hides by cloaking (invisible, not clickable) instead of SW_HIDE: a truly hidden window
 /// never gets WM_PAINT, so eframe spins at 100% CPU waiting for a frame.
+pub fn main_hwnd() -> isize {
+    MAIN_HWND.load(SeqCst)
+}
+
 pub fn hide_main() {
     let h = MAIN_HWND.load(SeqCst) as HWND;
     if h.is_null() || CLOAKED.load(SeqCst) {
