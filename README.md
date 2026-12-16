@@ -48,7 +48,7 @@ Rustclip\
 
 ## Building it yourself
 
-Rust (`cargo`) and the Visual Studio C++ Build Tools are installed for your account.
+You need Rust (`cargo`, from rustup.rs) and the Visual Studio C++ Build Tools.
 Open a **new** PowerShell window in the `github` folder:
 
 ```powershell
@@ -75,8 +75,17 @@ git push
 
 (First time only: create an empty repository on github.com, then
 `git remote add origin https://github.com/<you>/rustclip.git` and `git push -u origin main`.)
-To publish a release: GitHub → your repo → **Releases → Draft a new release**, and drag in
-the files from the `releases` folder.
+To publish a release: GitHub → your repo → **Releases → Draft a new release**, then:
+
+| From `releases\` | What to do |
+|---|---|
+| `Rustclip-v<version>-windows-x64.zip` | upload: the main download (already holds the exe and the install/uninstall scripts) |
+| `Rustclip.exe` | upload (optional): for running without installing |
+| `notes.md` | don't upload: copy its title and tag into the form, tick **Set as a pre-release** if its label says so, and paste the text below `---` into the description |
+| `install.cmd`, `install.ps1`, `uninstall.ps1` | don't upload: they're already in the zip |
+
+GitHub adds "Source code" downloads to every release by itself. The `releases` folder is
+outside the git repository on purpose, so `git push` never uploads it.
 
 ## How the code is organized
 
