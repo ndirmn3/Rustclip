@@ -36,7 +36,7 @@ Windows may show a "Windows protected your PC" warning because the app isn't sig
 | Select → **Protect** | lock important clips: Delete and Clear history skip them (🔒) |
 | ✏️ in the preview | open the editor (see below) |
 | ↗ in a link's preview | open the link in your default browser |
-| 🗎 in a link's or image's preview | **Open File** (same as right-click → Open File, see below) |
+| 🗎 in any preview | **Open File** (same as right-click → Open File, see below) |
 | 📁 in a Windows path's preview | open the folder or file (programs and scripts are only shown in File Explorer, never run) |
 
 ### Editing clips

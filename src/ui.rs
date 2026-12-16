@@ -1239,7 +1239,7 @@ impl App {
                 win::open(p);
             }
         }
-        if (it.is_link() || it.text().is_none()) && btn(ui, I_OPEN_FILE, "Open File") {
+        if btn(ui, I_OPEN_FILE, "Open File") {
             open_file(s, it.id);
         }
         y += 22.0;
