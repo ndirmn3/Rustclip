@@ -249,14 +249,14 @@ fn draw_stroke(img: &image::DynamicImage, pts: &[egui::Pos2], radius: f32, color
 }
 
 /// Paints a line number left of the first row of every line of `galley` (drawn at `origin`).
-pub(super) fn paint_line_numbers(ui: &Ui, galley: &Galley, origin: egui::Pos2, right_x: f32, size: f32) {
+fn paint_line_numbers(ui: &Ui, galley: &Galley, origin: egui::Pos2, left_x: f32, size: f32) {
     let clip = ui.clip_rect();
     let mut line = 1;
     let mut starts_line = true;
     for row in &galley.rows {
         let y = origin.y + row.rect.center().y;
         if starts_line && y > clip.top() - 20.0 && y < clip.bottom() + 20.0 {
-            ui.painter().text(pos2(right_x, y), Align2::RIGHT_CENTER, line.to_string(), FontId::monospace(size), SUBTLE());
+            ui.painter().text(pos2(left_x, y), Align2::LEFT_CENTER, line.to_string(), FontId::monospace(size), SUBTLE());
         }
         if starts_line {
             line += 1;
@@ -265,10 +265,11 @@ pub(super) fn paint_line_numbers(ui: &Ui, galley: &Galley, origin: egui::Pos2, r
     }
 }
 
-/// Room for line numbers of `text`, in points.
-pub(super) fn gutter_width(text: &str, size: f32) -> f32 {
-    let lines = text.matches('\n').count() + 1;
-    lines.to_string().len() as f32 * size * 0.62 + 16.0
+/// Room for the line numbers of `text` plus a gap before the text, in points.
+fn gutter_width(ui: &Ui, text: &str, size: f32) -> f32 {
+    let digits = (text.matches('\n').count() + 1).to_string().len();
+    let digit = ui.fonts(|f| f.glyph_width(&FontId::monospace(size), '0'));
+    (digits as f32 * digit + 20.0).ceil()
 }
 
 impl Editor {
@@ -583,7 +584,7 @@ impl TextState {
             self.preview_err = None;
         }
         ui.painter().rect(body, 6, PAPER(), Stroke::new(1.0_f32, BORDER()), StrokeKind::Inside);
-        let mut inner = ui.new_child(UiBuilder::new().max_rect(body.shrink(10.0)));
+        let mut inner = ui.new_child(UiBuilder::new().max_rect(body.shrink2(vec2(6.0, 10.0))));
         let font_id = if self.lang.is_some() { FontId::monospace(13.5) } else { font(14.0) };
         let TextState { text, lang, find, cache, focus, .. } = self;
         let lang = *lang;
@@ -605,7 +606,7 @@ impl TextState {
         };
         let mut changed = false;
         egui::ScrollArea::vertical().id_salt("editor-text").auto_shrink([false, false]).show(&mut inner, |ui| {
-            let gutter = gutter_width(text, 12.5);
+            let gutter = gutter_width(ui, text, 12.5);
             let out = TextEdit::multiline(text)
                 .id(Id::new("editor-text"))
                 .frame(false)
@@ -615,7 +616,7 @@ impl TextState {
                 .margin(egui::Margin { left: gutter as i8, ..Default::default() })
                 .layouter(&mut layouter)
                 .show(ui);
-            paint_line_numbers(ui, &out.galley, out.galley_pos, out.response.rect.left() + gutter - 8.0, 12.5);
+            paint_line_numbers(ui, &out.galley, out.galley_pos, out.response.rect.left(), 12.5);
             let resp = out.response;
             changed = resp.changed();
             if std::mem::take(focus) {

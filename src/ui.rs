@@ -1330,14 +1330,9 @@ impl App {
                 egui::ScrollArea::vertical().id_salt(("preview", it.id)).auto_shrink([false, false]).show(&mut inner, |ui| {
                     let shown: String = text.chars().take(20_000).collect();
                     let font_id = if lang.is_some() { FontId::monospace(12.5) } else { font(13.5) };
-                    let gutter = editor::gutter_width(&shown, 11.5);
                     let mut job = editor::code_job(&shown, lang, font_id, &[]);
-                    job.wrap.max_width = ui.available_width() - gutter;
-                    let galley = ui.fonts(|f| f.layout_job(job));
-                    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), galley.size().y), Sense::hover());
-                    let origin = rect.min + vec2(gutter, 0.0);
-                    editor::paint_line_numbers(ui, &galley, origin, origin.x - 8.0, 11.5);
-                    ui.painter().galley(origin, galley, TEXT());
+                    job.wrap.max_width = ui.available_width();
+                    ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Wrap));
                 });
             }
         }

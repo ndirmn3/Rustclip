@@ -41,7 +41,7 @@ More info, then Run anyway.
 | Folder button in a Windows path's preview | open the folder or file (programs and scripts are only shown in File Explorer, never run) |
 | Right-click an image in the preview | copy the hex color of that exact pixel |
 
-Text, code and links show line numbers in the preview and the editor.
+Text, code and links show line numbers in the editor.
 
 ### Editing clips
 
