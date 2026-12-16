@@ -26,6 +26,7 @@ fn main() -> eframe::Result {
     let store = Arc::new(Mutex::new(store::Store::open(dir)));
     let settings = win::lock(&store).settings.clone();
     win::set_shortcut(settings.shortcut);
+    win::set_enabled(settings.enabled);
     win::set_run_at_login(settings.start_at_login);
 
     let (recorded_tx, recorded_rx) = mpsc::channel();

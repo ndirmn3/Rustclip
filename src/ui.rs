@@ -6,7 +6,7 @@ use crate::text::{self as txt, Lang};
 use crate::win::{self, lock};
 use eframe::egui::{
     self, pos2, text::LayoutJob, vec2, Align, Align2, Color32, ColorImage, CornerRadius, FontData, FontDefinitions,
-    FontFamily, FontId, Id, Key, Layout, Modifiers, Rect, Response, Sense, Stroke, StrokeKind, TextEdit, TextWrapMode,
+    FontFamily, FontId, Id, Key, Layout, Modifiers, Rect, Response, Sense, Stroke, StrokeKind, TextEdit,
     TextureHandle, TextureOptions, Ui, UiBuilder, Vec2, ViewportCommand, WidgetInfo, WidgetType,
 };
 use std::collections::{HashMap, HashSet};
@@ -92,6 +92,8 @@ const I_FOLDER: char = '\u{E8B7}';
 const I_QUIT: char = '\u{E711}';
 const I_THEME: char = '\u{E790}';
 const I_OPEN_FILE: char = '\u{E8E5}';
+const I_QR: char = '\u{ED14}';
+const I_ENABLE: char = '\u{E8FB}';
 const I_RESET: char = '\u{E72C}';
 const I_LOCK: char = '\u{E72E}';
 const I_CLEAR_AUTO: char = '\u{E823}';
@@ -170,6 +172,8 @@ pub struct App {
     scroll_offset: f32,
     list_height: f32,
     dark: Option<bool>,
+    picked: Option<Color32>,
+    qr: Option<(String, TextureHandle, image::RgbaImage)>,
     sort: (Col, bool),
     confirm_reset: bool,
 }
@@ -222,6 +226,8 @@ impl App {
             scroll_offset: 0.0,
             list_height: 0.0,
             dark: None,
+            picked: None,
+            qr: None,
             sort: (Col::Copied, true),
             confirm_reset: false,
         }
@@ -303,6 +309,7 @@ impl eframe::App for App {
                 ed.flush(&mut s);
             }
         }
+        self.qr_popup(ctx);
         self.draw_toast(ctx);
     }
 }
@@ -550,6 +557,20 @@ fn kind_of(it: &Item) -> (&'static str, char, Color32) {
     }
 }
 
+/// A black-on-white QR code with the standard 4-module quiet zone, 8 pixels per module.
+fn qr_image(text: &str) -> Option<image::RgbaImage> {
+    let code = qrcode::QrCode::new(text.as_bytes()).ok()?;
+    let (n, dots) = (code.width(), code.to_colors());
+    let (quiet, scale) = (4, 8);
+    let size = ((n + 2 * quiet) * scale) as u32;
+    Some(image::RgbaImage::from_fn(size, size, |x, y| {
+        let (mx, my) = (x as usize / scale, y as usize / scale);
+        let inside = (quiet..n + quiet).contains(&mx) && (quiet..n + quiet).contains(&my);
+        let dark = inside && dots[(my - quiet) * n + mx - quiet] == qrcode::Color::Dark;
+        image::Rgba(if dark { [0, 0, 0, 255] } else { [255, 255, 255, 255] })
+    }))
+}
+
 fn open_file(s: &Store, id: u64) {
     let Some(it) = s.items.iter().find(|i| i.id == id) else { return };
     if it.text().is_none() {
@@ -671,7 +692,7 @@ impl App {
         }
         *budget -= 1;
         if self.thumbs.len() > MAX_THUMBS {
-            self.thumbs.clear(); // shortcut: crude cache bound; fine for a list that reloads lazily
+            self.thumbs.clear(); // thumbnails reload lazily as rows scroll into view
         }
         let tex = load_png(&s.thumb_path(id), 64).map(|img| ctx.load_texture(format!("t{id}"), img, TextureOptions::LINEAR));
         let out = tex.as_ref().map(|t| t.id());
@@ -1234,6 +1255,16 @@ impl App {
         if it.is_link() && btn(ui, editor::I_OPEN_LINK, "Open in browser") {
             win::open(it.text().unwrap_or("").trim());
         }
+        if it.is_link() && btn(ui, I_QR, "QR code") {
+            let url = it.text().unwrap_or("").trim().to_string();
+            match qr_image(&url) {
+                Some(img) => {
+                    let tex = ui.ctx().load_texture("qr", ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], &img), TextureOptions::NEAREST);
+                    self.qr = Some((url, tex, img));
+                }
+                None => self.toast = Some(("This link is too long for a QR code".into(), 0.0)),
+            }
+        }
         if let Some(p) = &path {
             if btn(ui, editor::I_OPEN_PATH, "Open") {
                 win::open(p);
@@ -1266,6 +1297,31 @@ impl App {
                     let r = Rect::from_min_size(body.min, size * scale);
                     ui.painter().rect_filled(r.expand(1.0), 4, BORDER());
                     ui.painter().image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                    let resp = ui.interact(r, Id::new(("preview-image", it.id)), Sense::click());
+                    if resp.secondary_clicked() {
+                        // The pane shows a small preview: read the exact pixel from the full image.
+                        self.picked = resp.interact_pointer_pos().and_then(|p| {
+                            let img = image::open(s.image_path(it.id)).ok()?.into_rgb8();
+                            let x = (((p.x - r.left()) / r.width()) * img.width() as f32).clamp(0.0, img.width() as f32 - 1.0) as u32;
+                            let y = (((p.y - r.top()) / r.height()) * img.height() as f32).clamp(0.0, img.height() as f32 - 1.0) as u32;
+                            let px = img.get_pixel(x, y);
+                            Some(Color32::from_rgb(px[0], px[1], px[2]))
+                        });
+                    }
+                    resp.context_menu(|ui| {
+                        let Some(c) = self.picked else { return };
+                        let hex = format!("#{:02X}{:02X}{:02X}", c.r(), c.g(), c.b());
+                        ui.horizontal(|ui| {
+                            let (sr, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                            ui.painter().rect(sr, 3, c, Stroke::new(1.0_f32, STRONG_BORDER()), StrokeKind::Inside);
+                            ui.label(egui::RichText::new(&hex).font(FontId::monospace(13.0)).color(TEXT()));
+                        });
+                        if ui.button(format!("Copy color {hex}")).clicked() {
+                            ui.ctx().copy_text(hex.clone());
+                            self.toast = Some((format!("Copied {hex}"), 0.0));
+                            ui.close_menu();
+                        }
+                    });
                 }
             }
             Content::Text { text } => {
@@ -1274,11 +1330,43 @@ impl App {
                 egui::ScrollArea::vertical().id_salt(("preview", it.id)).auto_shrink([false, false]).show(&mut inner, |ui| {
                     let shown: String = text.chars().take(20_000).collect();
                     let font_id = if lang.is_some() { FontId::monospace(12.5) } else { font(13.5) };
+                    let gutter = editor::gutter_width(&shown, 11.5);
                     let mut job = editor::code_job(&shown, lang, font_id, &[]);
-                    job.wrap.max_width = ui.available_width();
-                    ui.add(egui::Label::new(job).wrap_mode(TextWrapMode::Wrap));
+                    job.wrap.max_width = ui.available_width() - gutter;
+                    let galley = ui.fonts(|f| f.layout_job(job));
+                    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), galley.size().y), Sense::hover());
+                    let origin = rect.min + vec2(gutter, 0.0);
+                    editor::paint_line_numbers(ui, &galley, origin, origin.x - 8.0, 11.5);
+                    ui.painter().galley(origin, galley, TEXT());
                 });
             }
+        }
+    }
+
+    fn qr_popup(&mut self, ctx: &egui::Context) {
+        let Some((url, tex, img)) = &self.qr else { return };
+        let mut close = false;
+        let modal = egui::Modal::new(Id::new("qr")).show(ctx, |ui| {
+            ui.set_width(300.0);
+            ui.label(egui::RichText::new("QR code").font(semibold(16.0)).color(TEXT()));
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(egui::RichText::new(url).font(font(12.5)).color(SUBTLE())).truncate());
+            ui.add_space(10.0);
+            let (r, _) = ui.allocate_exact_size(vec2(300.0, 300.0), Sense::hover());
+            ui.painter().image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if button(ui, "Copy to clipboard").clicked() {
+                    let data = arboard::ImageData { width: img.width() as usize, height: img.height() as usize, bytes: std::borrow::Cow::Borrowed(img.as_raw()) };
+                    let ok = arboard::Clipboard::new().and_then(|mut c| c.set_image(data)).is_ok();
+                    self.toast = Some((if ok { "QR code copied" } else { "Couldn't copy the QR code" }.into(), 0.0));
+                    close = true;
+                }
+                close |= button(ui, "Close").clicked();
+            });
+        });
+        if close || modal.should_close() {
+            self.qr = None;
         }
     }
 
@@ -1306,6 +1394,14 @@ impl App {
         egui::ScrollArea::vertical().id_salt("settings").auto_shrink([false, false]).show(&mut ui, |ui| {
             let mut save = false;
             let mut set = s.settings.clone();
+
+            let enable_desc = if set.enabled { "Saves what you copy and opens with your shortcut" } else { "Off: copies aren't saved and the shortcut doesn't open Rustclip" };
+            self.setting_row(ui, I_ENABLE, "Enable Rustclip", enable_desc, 80.0, |ui| {
+                if toggle(ui, &mut set.enabled).changed() {
+                    win::set_enabled(set.enabled);
+                    save = true;
+                }
+            });
 
             self.setting_row(ui, I_DUP, "Ignore Duplicates", "Copying something already saved moves it to the top instead of adding it again", 80.0, |ui| {
                 save |= toggle(ui, &mut set.ignore_duplicates).changed();
@@ -1448,6 +1544,7 @@ impl App {
                     set = Settings::default();
                     win::set_shortcut(set.shortcut);
                     win::set_run_at_login(set.start_at_login);
+                    win::set_enabled(set.enabled);
                     self.recording = false;
                     win::set_recording(false);
                     save = true;
@@ -1536,5 +1633,14 @@ mod tests {
         assert_eq!(recorded_key(&key(Key::Num7, Modifiers::CTRL)).flatten().map(|s| s.vk), Some(b'7' as u16));
         assert_eq!(recorded_key(&key(Key::K, Modifiers::NONE)), None);
         assert_eq!(recorded_key(&key(Key::Escape, Modifiers::NONE)), Some(None));
+    }
+
+    #[test]
+    fn qr_codes_have_a_quiet_zone_and_finder_pattern() {
+        let img = qr_image("https://example.com").unwrap();
+        assert_eq!(img.width(), img.height());
+        assert_eq!(img.get_pixel(0, 0).0, [255, 255, 255, 255]);
+        assert_eq!(img.get_pixel(32, 32).0, [0, 0, 0, 255]); // top-left corner of the finder square
+        assert!(qr_image(&"x".repeat(5000)).is_none());
     }
 }

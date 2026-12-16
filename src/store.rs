@@ -32,6 +32,7 @@ pub struct Settings {
     pub auto_clear_days: i64,
     pub auto_update: bool,
     pub theme: Theme,
+    pub enabled: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -55,6 +56,7 @@ impl Default for Settings {
             auto_clear_days: 0,
             auto_update: true,
             theme: Theme::System,
+            enabled: true,
         }
     }
 }
@@ -243,7 +245,7 @@ impl Store {
 
     fn changed(&mut self) {
         self.version += 1;
-        // shortcut: rewrites the whole file on each change; fine up to a few thousand items,
+        // Rewrites the whole file on each change: fine up to a few thousand items,
         // switch to SQLite if histories get much bigger.
         write_json(&self.dir.join("history.json"), &self.items);
     }

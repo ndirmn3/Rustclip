@@ -6,6 +6,7 @@ use std::ops::Range;
 
 const I_EDIT: char = '\u{E70F}';
 const I_RUN: char = '\u{E768}';
+const I_DRAW: char = '\u{EE56}';
 pub(super) const I_OPEN_LINK: char = '\u{E8A7}';
 pub(super) const I_OPEN_PATH: char = '\u{E838}';
 const I_ROTATE: char = '\u{E7AD}';
@@ -84,6 +85,7 @@ struct TextState {
     msg: String,
     cache: Option<(u64, Arc<Galley>)>,
     show_preview: bool,
+    split: f32,
     preview: Option<HtmlPreview>,
     preview_err: Option<String>,
 }
@@ -113,7 +115,7 @@ fn physical(ctx: &egui::Context, r: Rect) -> wry::Rect {
 }
 
 impl HtmlPreview {
-    // shortcut: WebView2 shows at most ~2 MB of HTML this way; load from a temp file if bigger pages matter.
+    // WebView2 takes at most ~2 MB of HTML this way.
     fn open(ctx: &egui::Context, html: &str, rect: Rect) -> Result<HtmlPreview, String> {
         let mut data = wry::WebContext::new(Some(std::env::temp_dir().join("Rustclip-WebView2")));
         let web = wry::WebViewBuilder::new_with_web_context(&mut data)
@@ -136,6 +138,137 @@ struct ImageState {
     crop_edge: Option<[bool; 4]>,
     crop_from: (egui::Pos2, egui::Pos2),
     size: (u32, u32),
+    drawing: bool,
+    tool: Tool,
+    ink: Color32,
+    hex: String,
+    stroke: Vec<egui::Pos2>,
+    picked: Option<(u32, u32)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tool {
+    Marker,
+    Pen,
+    Highlighter,
+}
+
+impl Tool {
+    /// Line width in screen points, so it looks the same however much the image is zoomed.
+    fn width(self) -> f32 {
+        match self {
+            Tool::Marker => 8.0,
+            Tool::Pen => 3.0,
+            Tool::Highlighter => 22.0,
+        }
+    }
+    fn opacity(self) -> f32 {
+        if self == Tool::Highlighter { 0.35 } else { 1.0 }
+    }
+}
+
+const INKS: [(&str, u32); 12] = [
+    ("Black", 0x000000),
+    ("White", 0xFFFFFF),
+    ("Gray", 0x808080),
+    ("Brown", 0x8B4513),
+    ("Red", 0xE53935),
+    ("Orange", 0xFB8C00),
+    ("Yellow", 0xFDD835),
+    ("Green", 0x43A047),
+    ("Blue", 0x1E88E5),
+    ("Purple", 0x8E24AA),
+    ("Pink", 0xEC407A),
+    ("Cyan", 0x00ACC1),
+];
+
+fn hex_of(c: Color32) -> String {
+    format!("#{:02X}{:02X}{:02X}", c.r(), c.g(), c.b())
+}
+
+fn parse_hex(s: &str) -> Option<Color32> {
+    let s = s.trim().trim_start_matches('#');
+    let s = match s.len() {
+        3 => s.chars().flat_map(|c| [c, c]).collect(),
+        6 => s.to_string(),
+        _ => return None,
+    };
+    u32::from_str_radix(&s, 16).ok().map(rgb)
+}
+
+/// Paints a stroke (points in image pixels) onto a copy of `img`, with smooth edges.
+fn draw_stroke(img: &image::DynamicImage, pts: &[egui::Pos2], radius: f32, color: Color32, opacity: f32) -> image::DynamicImage {
+    let mut out = img.to_rgba8();
+    let (w, h) = out.dimensions();
+    let pad = radius + 1.0;
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for p in pts {
+        (x0, y0, x1, y1) = (x0.min(p.x), y0.min(p.y), x1.max(p.x), y1.max(p.y));
+    }
+    let left = (x0 - pad).floor().max(0.0) as u32;
+    let top = (y0 - pad).floor().max(0.0) as u32;
+    let right = ((x1 + pad).ceil() as i64).clamp(0, w as i64 - 1) as u32;
+    let bottom = ((y1 + pad).ceil() as i64).clamp(0, h as i64 - 1) as u32;
+    if pts.is_empty() || left > right || top > bottom {
+        return img.clone();
+    }
+    let bw = (right - left + 1) as usize;
+    let mut cover = vec![0f32; bw * (bottom - top + 1) as usize];
+    let mut stamp = |c: egui::Pos2| {
+        let ys = (c.y - pad).floor().max(top as f32) as u32..=((c.y + pad).ceil().min(bottom as f32)) as u32;
+        for y in ys {
+            for x in (c.x - pad).floor().max(left as f32) as u32..=((c.x + pad).ceil().min(right as f32)) as u32 {
+                let d = (pos2(x as f32 + 0.5, y as f32 + 0.5) - c).length();
+                let a = (radius + 0.5 - d).clamp(0.0, 1.0);
+                let i = (y - top) as usize * bw + (x - left) as usize;
+                cover[i] = cover[i].max(a);
+            }
+        }
+    };
+    stamp(pts[0]);
+    for seg in pts.windows(2) {
+        let steps = ((seg[1] - seg[0]).length() / (radius * 0.5).max(0.5)).ceil().max(1.0) as usize;
+        for i in 1..=steps {
+            stamp(seg[0].lerp(seg[1], i as f32 / steps as f32));
+        }
+    }
+    let ink = [color.r() as f32, color.g() as f32, color.b() as f32];
+    for (i, a) in cover.iter().enumerate().filter(|(_, a)| **a > 0.0) {
+        let a = a * opacity;
+        let px = out.get_pixel_mut(left + (i % bw) as u32, top + (i / bw) as u32);
+        for ch in 0..3 {
+            px[ch] = (px[ch] as f32 * (1.0 - a) + ink[ch] * a).round() as u8;
+        }
+        px[3] = (a * 255.0 + px[3] as f32 * (1.0 - a)).round() as u8;
+    }
+    if img.color().has_alpha() {
+        image::DynamicImage::ImageRgba8(out)
+    } else {
+        image::DynamicImage::ImageRgb8(image::DynamicImage::ImageRgba8(out).to_rgb8())
+    }
+}
+
+/// Paints a line number left of the first row of every line of `galley` (drawn at `origin`).
+pub(super) fn paint_line_numbers(ui: &Ui, galley: &Galley, origin: egui::Pos2, right_x: f32, size: f32) {
+    let clip = ui.clip_rect();
+    let mut line = 1;
+    let mut starts_line = true;
+    for row in &galley.rows {
+        let y = origin.y + row.rect.center().y;
+        if starts_line && y > clip.top() - 20.0 && y < clip.bottom() + 20.0 {
+            ui.painter().text(pos2(right_x, y), Align2::RIGHT_CENTER, line.to_string(), FontId::monospace(size), SUBTLE());
+        }
+        if starts_line {
+            line += 1;
+        }
+        starts_line = row.ends_with_newline;
+    }
+}
+
+/// Room for line numbers of `text`, in points.
+pub(super) fn gutter_width(text: &str, size: f32) -> f32 {
+    let lines = text.matches('\n').count() + 1;
+    lines.to_string().len() as f32 * size * 0.62 + 16.0
 }
 
 impl Editor {
@@ -155,6 +288,7 @@ impl Editor {
                     msg: String::new(),
                     cache: None,
                     show_preview: false,
+                    split: 0.5,
                     preview: None,
                     preview_err: None,
                 };
@@ -168,7 +302,22 @@ impl Editor {
                 let format = FORMATS.into_iter().find(|f| *f == ext).unwrap_or("png");
                 let tex = texture(ctx, &img);
                 let size = (img.width(), img.height());
-                Kind::Image(ImageState { img, tex, format, cropping: false, crop: None, crop_edge: None, crop_from: Default::default(), size })
+                Kind::Image(ImageState {
+                    img,
+                    tex,
+                    format,
+                    cropping: false,
+                    crop: None,
+                    crop_edge: None,
+                    crop_from: Default::default(),
+                    size,
+                    drawing: false,
+                    tool: Tool::Marker,
+                    ink: rgb(0xE53935),
+                    hex: "#E53935".into(),
+                    stroke: Vec::new(),
+                    picked: None,
+                })
             }
         };
         Some(Editor { id, kind })
@@ -389,9 +538,19 @@ impl TextState {
 
         let area = Rect::from_min_max(pos2(full.left(), rep_row.bottom() + 12.0), full.max);
         let t = ui.ctx().animate_bool_with_time(Id::new("html-preview-slide"), self.show_preview, 0.25);
-        let split = area.left() + area.width() * (1.0 - 0.5 * t);
+        let split = area.left() + area.width() * (1.0 - (1.0 - self.split) * t);
         let body = Rect::from_min_max(area.min, pos2(split - 6.0 * t, area.bottom()));
         let pane = Rect::from_min_max(pos2(split + 6.0 * t, area.top()), area.max);
+        if self.show_preview && t >= 1.0 {
+            let handle = Rect::from_min_max(pos2(split - 6.0, area.top()), pos2(split + 6.0, area.bottom()));
+            let resp = ui.interact(handle, Id::new("html-preview-divider"), Sense::drag()).on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+            if resp.hovered() || resp.dragged() {
+                ui.painter().rect_filled(Rect::from_center_size(handle.center(), vec2(3.0, 40.0)), 2, STRONG_BORDER());
+            }
+            if let Some(p) = resp.interact_pointer_pos().filter(|_| resp.dragged()) {
+                self.split = ((p.x - area.left()) / area.width()).clamp(0.15, 0.85);
+            }
+        }
         if t > 0.0 {
             ui.painter().rect(pane, 6, PAPER(), Stroke::new(1.0_f32, BORDER()), StrokeKind::Inside);
         }
@@ -446,15 +605,18 @@ impl TextState {
         };
         let mut changed = false;
         egui::ScrollArea::vertical().id_salt("editor-text").auto_shrink([false, false]).show(&mut inner, |ui| {
-            let resp = ui.add(
-                TextEdit::multiline(text)
-                    .id(Id::new("editor-text"))
-                    .frame(false)
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(((body.height() - 20.0) / 18.0).max(1.0) as usize)
-                    .lock_focus(lang.is_some())
-                    .layouter(&mut layouter),
-            );
+            let gutter = gutter_width(text, 12.5);
+            let out = TextEdit::multiline(text)
+                .id(Id::new("editor-text"))
+                .frame(false)
+                .desired_width(f32::INFINITY)
+                .desired_rows(((body.height() - 20.0) / 18.0).max(1.0) as usize)
+                .lock_focus(lang.is_some())
+                .margin(egui::Margin { left: gutter as i8, ..Default::default() })
+                .layouter(&mut layouter)
+                .show(ui);
+            paint_line_numbers(ui, &out.galley, out.galley_pos, out.response.rect.left() + gutter - 8.0, 12.5);
+            let resp = out.response;
             changed = resp.changed();
             if std::mem::take(focus) {
                 resp.request_focus();
@@ -502,6 +664,12 @@ impl ImageState {
         if tool_button(&mut r, I_CROP, if self.cropping { "Cancel crop" } else { "Crop" }, if self.cropping { ACCENT() } else { TEXT() }).clicked() {
             self.cropping = !self.cropping;
             self.crop = None;
+            self.drawing = false;
+        }
+        if tool_button(&mut r, I_DRAW, if self.drawing { "Stop drawing" } else { "Draw" }, if self.drawing { ACCENT() } else { TEXT() }).clicked() {
+            self.drawing = !self.drawing;
+            self.cropping = false;
+            self.crop = None;
         }
         let selection = self.crop.map(|(a, b)| Rect::from_two_pos(a, b)).filter(|c| c.width() >= 2.0 && c.height() >= 2.0);
         if self.cropping {
@@ -515,9 +683,38 @@ impl ImageState {
 
         let row2 = row.translate(vec2(0.0, 40.0));
         let mut r2 = ui.new_child(UiBuilder::new().max_rect(row2).layout(Layout::left_to_right(Align::Center)));
+        let (w0, h0) = (self.img.width() as f64, self.img.height() as f64);
+        if self.drawing {
+            let tools = [(Tool::Marker, "Marker".to_string()), (Tool::Pen, "Pen".to_string()), (Tool::Highlighter, "Highlighter".to_string())];
+            if let Some(t) = segmented(&mut r2, "editor-tool", &tools, self.tool, |_| true) {
+                self.tool = t;
+            }
+            r2.add_space(16.0);
+            for (name, c) in INKS {
+                let c = rgb(c);
+                let (sr, resp) = r2.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+                if self.ink == c {
+                    r2.painter().circle_stroke(sr.center(), 10.5, Stroke::new(2.0_f32, ACCENT()));
+                }
+                r2.painter().circle(sr.center(), 7.5, c, Stroke::new(1.0_f32, STRONG_BORDER()));
+                label_info(&resp, WidgetType::Button, name);
+                if resp.on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    self.ink = c;
+                    self.hex = hex_of(c);
+                }
+            }
+            r2.add_space(10.0);
+            if search_box(&mut r2, &mut self.hex, "#RRGGBB", "editor-hex", 96.0).changed() {
+                if let Some(c) = parse_hex(&self.hex) {
+                    self.ink = c;
+                }
+            }
+            let (sr, _) = r2.allocate_exact_size(vec2(26.0, 22.0), Sense::hover());
+            r2.painter().rect(sr.shrink2(vec2(3.0, 0.0)), 4, self.ink, Stroke::new(1.0_f32, STRONG_BORDER()), StrokeKind::Inside);
+            return self.canvas(ui, id, row2);
+        }
         icon(&r2, pos2(row2.left() + 12.0, row2.center().y), I_RESIZE, 14.0, TEXT());
         r2.add_space(28.0);
-        let (w0, h0) = (self.img.width() as f64, self.img.height() as f64);
         let (mut w, mut h) = self.size;
         r2.label("Width");
         if r2.add(egui::DragValue::new(&mut w).range(1..=20_000)).changed() {
@@ -544,12 +741,77 @@ impl ImageState {
             r2.label(egui::RichText::new("JPEG has no transparency: see-through parts become white").font(font(12.0)).color(SUBTLE()));
         }
 
+        self.canvas(ui, id, row2);
+    }
+
+    /// The image itself: right-click for its color, drag to draw or crop.
+    fn canvas(&mut self, ui: &mut Ui, id: u64, row2: Rect) {
+        let full = ui.max_rect();
+        let (w0, h0) = (self.img.width() as f64, self.img.height() as f64);
         let body = Rect::from_min_max(pos2(full.left(), row2.bottom() + 12.0), full.max);
         let size = self.tex.size_vec2();
         let scale = (body.width() / size.x).min(body.height() / size.y).min(4.0);
         let shown = Rect::from_center_size(body.center(), size * scale);
         ui.painter().rect_filled(shown.expand(1.0), 2, BORDER());
         ui.painter().image(self.tex.id(), shown, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+
+        let to_img = |p: egui::Pos2| pos2((p.x - shown.left()) / shown.width() * w0 as f32, (p.y - shown.top()) / shown.height() * h0 as f32);
+        let to_screen = |p: egui::Pos2| pos2(shown.left() + p.x / w0 as f32 * shown.width(), shown.top() + p.y / h0 as f32 * shown.height());
+        let sense = if self.drawing { Sense::click_and_drag() } else { Sense::click() };
+        let resp = ui.interact(shown, Id::new("editor-image"), sense);
+        if resp.secondary_clicked() {
+            self.picked = resp.interact_pointer_pos().map(|p| {
+                let q = to_img(p);
+                ((q.x.max(0.0) as u32).min(self.img.width() - 1), (q.y.max(0.0) as u32).min(self.img.height() - 1))
+            });
+        }
+        resp.context_menu(|ui| {
+            let Some((x, y)) = self.picked else { return };
+            use image::GenericImageView;
+            let p = self.img.get_pixel(x, y);
+            let c = Color32::from_rgb(p[0], p[1], p[2]);
+            let hex = hex_of(c);
+            ui.horizontal(|ui| {
+                let (sr, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                ui.painter().rect(sr, 3, c, Stroke::new(1.0_f32, STRONG_BORDER()), StrokeKind::Inside);
+                ui.label(egui::RichText::new(&hex).font(FontId::monospace(13.0)).color(TEXT()));
+            });
+            if ui.button(format!("Copy color {hex}")).clicked() {
+                ui.ctx().copy_text(hex.clone());
+                ui.close_menu();
+            }
+            if ui.button("Draw with this color").clicked() {
+                (self.ink, self.hex, self.drawing, self.cropping) = (c, hex, true, false);
+                ui.close_menu();
+            }
+        });
+        if self.drawing {
+            let resp = resp.on_hover_cursor(egui::CursorIcon::Crosshair);
+            let held = resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
+            if held {
+                if let Some(q) = resp.interact_pointer_pos().map(to_img) {
+                    if self.stroke.last() != Some(&q) {
+                        self.stroke.push(q);
+                    }
+                }
+            }
+            let ink = self.ink.gamma_multiply(self.tool.opacity());
+            let pts: Vec<_> = self.stroke.iter().map(|p| to_screen(*p)).collect();
+            match pts.len() {
+                0 => {}
+                1 => {
+                    ui.painter().circle_filled(pts[0], self.tool.width() / 2.0, ink);
+                }
+                _ => {
+                    ui.painter().add(egui::Shape::line(pts, Stroke::new(self.tool.width(), ink)));
+                }
+            }
+            if !held && !self.stroke.is_empty() {
+                let radius = self.tool.width() / 2.0 * w0 as f32 / shown.width();
+                let img = draw_stroke(&self.img, &std::mem::take(&mut self.stroke), radius, self.ink, self.tool.opacity());
+                self.apply(&ui.ctx().clone(), id, img);
+            }
+        }
         if self.cropping {
             let to_px = |p: egui::Pos2| {
                 let p = shown.clamp(p);
@@ -640,5 +902,29 @@ impl ImageState {
                 ui.painter().galley(pill.center() - g.size() / 2.0, g, Color32::WHITE);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_hex_colors() {
+        assert_eq!(parse_hex("#1E88E5"), Some(rgb(0x1E88E5)));
+        assert_eq!(parse_hex("f00"), Some(rgb(0xFF0000)));
+        assert_eq!(parse_hex("#12345"), None);
+        assert_eq!(parse_hex("#GGGGGG"), None);
+        assert_eq!(hex_of(rgb(0x0A0B0C)), "#0A0B0C");
+    }
+
+    #[test]
+    fn strokes_paint_only_along_the_line() {
+        let white = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(20, 20, image::Rgb([255, 255, 255])));
+        let out = draw_stroke(&white, &[pos2(2.0, 10.0), pos2(18.0, 10.0)], 2.0, rgb(0x000000), 1.0).into_rgb8();
+        assert_eq!(out.get_pixel(10, 9).0, [0, 0, 0]);
+        assert_eq!(out.get_pixel(10, 2).0, [255, 255, 255]);
+        let faint = draw_stroke(&white, &[pos2(10.0, 10.0)], 3.0, rgb(0x000000), 0.35).into_rgb8();
+        assert_eq!(faint.get_pixel(10, 10).0, [166, 166, 166]);
     }
 }

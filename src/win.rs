@@ -26,6 +26,7 @@ static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static SHORTCUT: AtomicU32 = AtomicU32::new(0);
 static RECORDING: AtomicBool = AtomicBool::new(false);
+static ENABLED: AtomicBool = AtomicBool::new(true);
 static JUST_SHOWN: AtomicBool = AtomicBool::new(false);
 static IGNORE_SEQ: AtomicU32 = AtomicU32::new(0);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
@@ -225,6 +226,10 @@ fn pack(s: Shortcut) -> u32 {
     s.vk as u32 | (s.win as u32) << 16 | (s.ctrl as u32) << 17 | (s.alt as u32) << 18 | (s.shift as u32) << 19
 }
 
+pub fn set_enabled(on: bool) {
+    ENABLED.store(on, SeqCst);
+}
+
 pub fn set_shortcut(s: Shortcut) {
     SHORTCUT.store(pack(s), SeqCst);
 }
@@ -291,7 +296,7 @@ unsafe extern "system" fn hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESUL
                     repaint();
                     return 1; // swallow it so Windows doesn't act on it
                 }
-            } else if any_mod && pack(s) == target {
+            } else if any_mod && ENABLED.load(SeqCst) && pack(s) == target {
                 // Every press (and auto-repeat) just opens / brings to front, which is harmless
                 // to repeat. Don't track key-ups: the hook can miss them while focus moves to
                 // Rustclip, which used to make the next press look like a repeat and do nothing.
@@ -304,7 +309,7 @@ unsafe extern "system" fn hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESUL
     CallNextHookEx(null_mut(), code, wp, lp)
 }
 
-/// shortcut: low-level hooks don't see keys while an app running as administrator is focused
+/// Low-level hooks don't see keys while an app running as administrator is focused
 /// (Windows' UIPI rule). Fix if needed: sign the exe, install it under Program Files and add
 /// uiAccess="true" to its manifest, which lets accessibility-style tools see those keys.
 pub fn spawn_hook() {
@@ -508,6 +513,9 @@ unsafe fn capture() {
     }
     LAST_SEQ.set(seq);
     let Some(store) = STORE.get() else { return };
+    if !ENABLED.load(SeqCst) {
+        return;
+    }
     if is_private() {
         return;
     }

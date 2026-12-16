@@ -125,7 +125,7 @@ pub enum Tok {
 }
 
 /// Splits code into colored spans (byte ranges). Unlisted bytes are plain.
-/// shortcut: a hand-written tokenizer, not a real parser; good enough for coloring snippets.
+/// A hand-written tokenizer, not a real parser: good enough for coloring snippets.
 pub fn spans(text: &str, lang: Lang) -> Vec<(Range<usize>, Tok)> {
     let b = text.as_bytes();
     let mut out = Vec::new();
