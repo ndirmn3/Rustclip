@@ -1356,9 +1356,11 @@ impl App {
         if cb.clicked() {
             self.toggle_selected(id);
         } else if resp.clicked() {
-            if mods.shift {
-                self.select_range(s, pos, mods.command);
-            } else if mods.command {
+            let (held_ctrl, held_shift) = win::held_ctrl_shift();
+            let (ctrl, shift) = (mods.command || held_ctrl, mods.shift || held_shift);
+            if shift {
+                self.select_range(s, pos, ctrl);
+            } else if ctrl {
                 self.toggle_selected(id);
             } else {
                 self.copy(ui.ctx(), id);

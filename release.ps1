@@ -13,7 +13,8 @@ $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches
 $out = Join-Path $PSScriptRoot "..\releases"
 New-Item -ItemType Directory -Force $out | Out-Null
 Get-ChildItem $out -Filter "Rustclip-v*-windows-x64.zip" | Remove-Item
-Copy-Item target\release\rustclip.exe (Join-Path $out "Rustclip.exe") -Force
+$targetDir = (cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).target_directory
+Copy-Item (Join-Path $targetDir "release\rustclip.exe") (Join-Path $out "Rustclip.exe") -Force
 Copy-Item installer\* $out -Force
 $files = "Rustclip.exe", "install.cmd", "install.ps1", "uninstall.ps1" | ForEach-Object { Join-Path $out $_ }
 Compress-Archive -Path $files -DestinationPath (Join-Path $out "Rustclip-v$version-windows-x64.zip") -Force

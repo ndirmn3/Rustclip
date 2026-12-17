@@ -685,6 +685,11 @@ pub fn open(target: &str) {
     }
 }
 
+pub fn held_ctrl_shift() -> (bool, bool) {
+    let down = |vk: u16| unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000 != 0;
+    (down(VK_CONTROL), down(VK_SHIFT))
+}
+
 pub fn reveal(path: &str) {
     let args = wide(&format!("/select,\"{path}\""));
     unsafe { ShellExecuteW(null_mut(), wide("open").as_ptr(), wide("explorer.exe").as_ptr(), args.as_ptr(), null(), SW_SHOWNORMAL) };
