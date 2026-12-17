@@ -65,6 +65,23 @@ impl Default for Settings {
 pub enum Content {
     Text { text: String },
     Image { width: u32, height: u32 },
+    Files { files: Vec<FileRef> },
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct FileRef {
+    pub path: String,
+    pub dir: bool,
+}
+
+impl FileRef {
+    pub fn name(&self) -> String {
+        Path::new(&self.path).file_name().map_or(self.path.clone(), |n| n.to_string_lossy().to_string())
+    }
+}
+
+pub fn files_hash(files: &[FileRef]) -> u64 {
+    hash(b'F', files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>().join("\n").as_bytes())
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -83,7 +100,23 @@ impl Item {
     pub fn text(&self) -> Option<&str> {
         match &self.content {
             Content::Text { text } => Some(text),
-            Content::Image { .. } => None,
+            _ => None,
+        }
+    }
+    pub fn files(&self) -> Option<&[FileRef]> {
+        match &self.content {
+            Content::Files { files } => Some(files),
+            _ => None,
+        }
+    }
+    pub fn is_image(&self) -> bool {
+        matches!(self.content, Content::Image { .. })
+    }
+    pub fn search_text(&self) -> String {
+        match &self.content {
+            Content::Text { text } => text.clone(),
+            Content::Image { .. } => String::new(),
+            Content::Files { files } => files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>().join("\n"),
         }
     }
     pub fn is_link(&self) -> bool {
@@ -130,7 +163,7 @@ impl Store {
             write_json(&history, &items);
         }
         let images = dir.join("images");
-        for it in items.iter_mut().filter(|it| it.text().is_none()) {
+        for it in items.iter_mut().filter(|it| it.is_image()) {
             it.bytes = image_files(&images, it.id).filter_map(|p| fs::metadata(p).ok()).map(|m| m.len()).sum();
         }
         let settings = read_json(&dir.join("settings.json")).unwrap_or_default();
@@ -284,6 +317,19 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rustclip-test-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         Store::open(dir)
+    }
+
+    #[test]
+    fn file_clips_survive_a_reload() {
+        let mut s = temp_store("files");
+        let files = vec![FileRef { path: r"C:\Users\me\Docs".into(), dir: true }, FileRef { path: r"C:\Users\me\a.txt".into(), dir: false }];
+        let h = files_hash(&files);
+        let Check::New(id) = s.check(h, 0) else { panic!() };
+        s.insert(Item { id, hash: h, time: 0, bytes: 1, protected: false, content: Content::Files { files: files.clone() } });
+        add_text(&mut s, "after");
+        let s2 = Store::open(s.dir.clone());
+        assert_eq!(s2.items.len(), 2);
+        assert!(s2.items.iter().any(|i| i.files() == Some(&files[..])));
     }
 
     fn add_text(s: &mut Store, text: &str) -> Check {

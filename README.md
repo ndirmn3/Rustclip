@@ -40,8 +40,18 @@ More info, then Run anyway.
 | File button in any preview | Open File (same as in the right-click menu, see below) |
 | Folder button in a Windows path's preview | open the folder or file (programs and scripts are only shown in File Explorer, never run) |
 | Right-click an image in the preview | copy the hex color of that exact pixel |
+| Copy files or folders in File Explorer (or any app that copies them) | save them as a clip; click the row to copy them again and paste them anywhere |
+| Files and Folders in the sidebar | show only copied files and folders |
+| Hover a folder clip | list the files and folders inside it |
+| Open original button in a file or folder clip's preview | open the file or folder where it was copied from (also in the right-click menu) |
 
 Text, code and links show line numbers in the editor.
+
+A file or folder clip saves only its location, not a copy. If the original is moved or
+deleted, copying it again or opening it won't work, and the preview says so.
+
+Lists, settings and previews stretch a little and spring back when you scroll past the top or
+bottom. This follows the Windows "Animation effects" setting.
 
 ### Editing clips
 
@@ -204,5 +214,4 @@ installer/        install.cmd / install.ps1 / uninstall.ps1 (per-user install, I
   keys typed into elevated windows from normal apps (neither hooks nor `RegisterHotKey` see
   them), so Windows' own panel opens instead. The fix would be a signed build with
   `uiAccess="true"` installed under Program Files.
-- Copied files (in File Explorer) aren't recorded, only text and images.
 - The history is one JSON file rewritten on each change, which is fine for thousands of items.

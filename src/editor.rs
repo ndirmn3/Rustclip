@@ -290,6 +290,7 @@ impl Editor {
                 st.analyze();
                 Kind::Text(st)
             }
+            Content::Files { .. } => return None,
             Content::Image { .. } => {
                 let path = s.image_path(id);
                 let img = image::open(&path).ok()?;

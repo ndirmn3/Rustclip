@@ -1,4 +1,4 @@
-use crate::store::{self, Check, Content, Item, Shortcut, Store};
+use crate::store::{self, Check, Content, FileRef, Item, Shortcut, Store};
 use std::cell::Cell;
 use std::fs::File;
 use std::io::BufWriter;
@@ -532,7 +532,27 @@ unsafe fn capture() {
         }
     };
 
-    if let Ok(text) = cb.get_text() {
+    const CF_DIB: u32 = 8;
+    let listed = if IsClipboardFormatAvailable(CF_DIB) != 0 { Vec::new() } else { cb.get().file_list().unwrap_or_default() };
+    let files: Vec<FileRef> = listed.into_iter().map(|p| FileRef { dir: p.is_dir(), path: p.to_string_lossy().to_string() }).collect();
+    if !files.is_empty() {
+        let hash = store::files_hash(&files);
+        if is_own_write(hash) {
+            return;
+        }
+        let mut s = lock(store);
+        match s.check(hash, now) {
+            Check::New(id) => {
+                let bytes = files.iter().map(|f| f.path.len() as u64).sum();
+                s.insert(Item { id, hash, time: now, bytes, protected: false, content: Content::Files { files } });
+            }
+            Check::Full { notify } => {
+                drop(s);
+                full(notify);
+            }
+            Check::Moved => {}
+        }
+    } else if let Ok(text) = cb.get_text() {
         if text.trim().is_empty() {
             return;
         }
@@ -658,12 +678,22 @@ pub fn open(target: &str) {
     let is_link = target.starts_with("http://") || target.starts_with("https://");
     unsafe {
         if !is_link && RUNNABLE.contains(&ext.as_str()) {
-            let args = wide(&format!("/select,\"{target}\""));
-            ShellExecuteW(null_mut(), wide("open").as_ptr(), wide("explorer.exe").as_ptr(), args.as_ptr(), null(), SW_SHOWNORMAL);
+            reveal(target);
         } else {
             ShellExecuteW(null_mut(), wide("open").as_ptr(), wide(target).as_ptr(), null(), null(), SW_SHOWNORMAL);
         }
     }
+}
+
+pub fn reveal(path: &str) {
+    let args = wide(&format!("/select,\"{path}\""));
+    unsafe { ShellExecuteW(null_mut(), wide("open").as_ptr(), wide("explorer.exe").as_ptr(), args.as_ptr(), null(), SW_SHOWNORMAL) };
+}
+
+pub fn animations_on() -> bool {
+    let mut on: BOOL = 1;
+    unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &mut on as *mut BOOL as *mut _, 0) };
+    on != 0
 }
 
 pub fn open_at_line(path: &Path, line: usize) {
@@ -709,6 +739,7 @@ unsafe fn copy_item(id: u64) {
             let (width, height) = (i.width() as usize, i.height() as usize);
             cb.set_image(arboard::ImageData { width, height, bytes: i.into_raw().into() }).is_ok()
         }),
+        Content::Files { files } => cb.set().file_list(&files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>()).is_ok(),
     };
     if ok {
         // Our own write triggers WM_CLIPBOARDUPDATE; remember it so it isn't saved again.

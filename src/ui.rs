@@ -1,7 +1,7 @@
 #[path = "editor.rs"]
 mod editor;
 
-use crate::store::{Content, Item, Settings, Shortcut, Store, Theme, AUTO_CLEAR_DAYS, LIMITS};
+use crate::store::{Content, FileRef, Item, Settings, Shortcut, Store, Theme, AUTO_CLEAR_DAYS, LIMITS};
 use crate::text::{self as txt, Lang};
 use crate::win::{self, lock};
 use eframe::egui::{
@@ -89,6 +89,8 @@ const I_LIMIT: char = '\u{E9D9}';
 const I_POWER: char = '\u{E7E8}';
 const I_UPDATE: char = '\u{E895}';
 const I_FOLDER: char = '\u{E8B7}';
+const I_FILE: char = '\u{E7C3}';
+const I_OPEN_ORIGINAL: char = '\u{E7AC}';
 const I_QUIT: char = '\u{E711}';
 const I_THEME: char = '\u{E790}';
 const I_OPEN_FILE: char = '\u{E8E5}';
@@ -114,6 +116,7 @@ enum Filter {
     Text,
     Images,
     Links,
+    Files,
 }
 
 impl Filter {
@@ -123,14 +126,16 @@ impl Filter {
             Filter::Text => "Text",
             Filter::Images => "Images",
             Filter::Links => "Links",
+            Filter::Files => "Files and Folders",
         }
     }
     fn matches(self, it: &Item) -> bool {
         match self {
             Filter::All => true,
             Filter::Text => it.text().is_some() && !it.is_link(),
-            Filter::Images => it.text().is_none(),
+            Filter::Images => it.is_image(),
             Filter::Links => it.is_link(),
+            Filter::Files => it.files().is_some(),
         }
     }
 }
@@ -160,6 +165,10 @@ pub struct App {
     preview_tex: Option<(u64, TextureHandle)>,
     langs: HashMap<u64, (u64, Option<Lang>)>,
     preview_path: Option<(u64, Option<String>)>,
+    listing: Option<Listing>,
+    rubber_list: Rubber,
+    rubber_settings: Rubber,
+    rubber_preview: Rubber,
     editor: Option<editor::Editor>,
     logo: TextureHandle,
     recording: bool,
@@ -214,6 +223,10 @@ impl App {
             preview_tex: None,
             langs: HashMap::new(),
             preview_path: None,
+            listing: None,
+            rubber_list: Rubber::default(),
+            rubber_settings: Rubber::default(),
+            rubber_preview: Rubber::default(),
             editor: None,
             logo,
             recording: false,
@@ -553,6 +566,16 @@ fn kind_of(it: &Item) -> (&'static str, char, Color32) {
         Content::Image { .. } => ("Image", I_PHOTO, PINK()),
         Content::Text { .. } if it.is_link() => ("Link", I_LINK, GREEN()),
         Content::Text { .. } => ("Text", I_DOC, BLUE()),
+        Content::Files { ref files } if files.len() == 1 && files[0].dir => ("Folder", I_FOLDER, AMBER()),
+        Content::Files { ref files } if files.len() == 1 => ("File", I_FILE, AMBER()),
+        Content::Files { .. } => ("Files", I_FILE, AMBER()),
+    }
+}
+
+fn files_label(files: &[FileRef]) -> String {
+    match files {
+        [one] => one.name(),
+        _ => format!("{} items: {}", files.len(), files.iter().take(5).map(FileRef::name).collect::<Vec<_>>().join(", ")),
     }
 }
 
@@ -571,7 +594,7 @@ fn qr_image(text: &str) -> Option<image::RgbaImage> {
 
 fn open_file(s: &Store, id: u64) {
     let Some(it) = s.items.iter().find(|i| i.id == id) else { return };
-    if it.text().is_none() {
+    if it.is_image() {
         win::open(&s.image_path(id).to_string_lossy());
         return;
     }
@@ -579,6 +602,115 @@ fn open_file(s: &Store, id: u64) {
     let needle = format!("\"id\": {id},");
     let line = std::fs::read_to_string(&path).ok().and_then(|t| t.lines().position(|l| l.trim() == needle)).map_or(1, |i| i + 1);
     win::open_at_line(&path, line);
+}
+
+fn open_original(files: &[FileRef]) -> Option<String> {
+    let first = files.first()?;
+    if !std::path::Path::new(&first.path).exists() {
+        return Some(format!("{} no longer exists", first.name()));
+    }
+    if files.len() == 1 {
+        win::open(&first.path);
+    } else {
+        win::reveal(&first.path);
+    }
+    None
+}
+
+struct Listing {
+    hash: u64,
+    entries: Vec<(String, bool)>,
+    summary: String,
+    gone: bool,
+}
+
+fn listing(hash: u64, files: &[FileRef]) -> Listing {
+    let local = |f: &FileRef| !f.path.starts_with(r"\\");
+    let gone = files.iter().any(|f| local(f) && !std::path::Path::new(&f.path).exists());
+    let (entries, summary) = match files {
+        [one] if one.dir && local(one) => {
+            let mut v: Vec<(String, bool)> = std::fs::read_dir(&one.path)
+                .map(|d| d.flatten().take(2000).map(|e| (e.file_name().to_string_lossy().to_string(), e.file_type().is_ok_and(|t| t.is_dir()))).collect())
+                .unwrap_or_default();
+            v.sort_by_cached_key(|(n, d)| (!d, n.to_lowercase()));
+            let n = v.len();
+            (v, format!("{n} items"))
+        }
+        [one] if one.dir => (vec![(one.name(), true)], "Network folder".into()),
+        [one] => {
+            let size = if !local(one) { "Network file".into() } else { std::fs::metadata(&one.path).map_or("Missing".into(), |m| fmt_size(m.len())) };
+            (vec![(one.name(), false)], size)
+        }
+        _ => (files.iter().map(|f| (f.name(), f.dir)).collect(), format!("{} items", files.len())),
+    };
+    Listing { hash, entries, summary, gone }
+}
+
+const RUBBER_MAX: f32 = 22.0;
+
+fn rubber_pull(offset: f32, delta: f32) -> f32 {
+    let strength = (1.0 - offset.abs() / RUBBER_MAX).powi(2).max(0.05);
+    let push = delta.abs().min(56.0) * 0.16 * strength;
+    (offset + if delta < 0.0 { push } else { -push }).clamp(-RUBBER_MAX, RUBBER_MAX)
+}
+
+fn rubber_ease(t: f32) -> f32 {
+    let bezier = |a: f32, b: f32, s: f32| 3.0 * a * s * (1.0 - s).powi(2) + 3.0 * b * s * s * (1.0 - s) + s.powi(3);
+    let (mut lo, mut hi) = (0.0, 1.0);
+    for _ in 0..24 {
+        let mid = (lo + hi) / 2.0;
+        if bezier(0.25, 0.3, mid) < t {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    bezier(0.9, 1.0, (lo + hi) / 2.0)
+}
+
+#[derive(Default)]
+struct Rubber {
+    offset: f32,
+    idle_at: f64,
+    release: Option<(f32, f64)>,
+    edges: (bool, bool),
+}
+
+impl Rubber {
+    fn update(&mut self, ui: &Ui, rect: Rect) -> f32 {
+        let now = ui.input(|i| i.time);
+        let delta = if ui.rect_contains_pointer(rect) { -ui.input(|i| i.raw_scroll_delta.y) } else { 0.0 };
+        let at_edge = if delta < 0.0 { self.edges.0 } else { self.edges.1 };
+        if delta != 0.0 && at_edge && win::animations_on() {
+            self.offset = rubber_pull(self.offset, delta);
+            self.release = None;
+            self.idle_at = now + 0.12;
+        } else if self.offset != 0.0 && self.release.is_none() && (delta != 0.0 || now >= self.idle_at) {
+            self.release = Some((self.offset, now));
+        }
+        if let Some((from, start)) = self.release {
+            let t = ((now - start) / 0.76) as f32;
+            self.offset = if t >= 1.0 { 0.0 } else { from * (1.0 - rubber_ease(t)) };
+            if t >= 1.0 {
+                self.release = None;
+            }
+        }
+        if self.offset != 0.0 {
+            ui.ctx().request_repaint();
+        }
+        self.offset
+    }
+
+    fn edges<R>(&mut self, out: &egui::scroll_area::ScrollAreaOutput<R>) {
+        let max = (out.content_size.y - out.inner_rect.height()).max(0.0);
+        self.edges = (out.state.offset.y <= 0.5, out.state.offset.y >= max - 1.0);
+    }
+}
+
+fn rubber_child(ui: &mut Ui, rect: Rect, offset: f32) -> Ui {
+    let mut child = ui.new_child(UiBuilder::new().max_rect(rect.translate(vec2(0.0, offset))));
+    child.set_clip_rect(rect.intersect(ui.clip_rect()));
+    child
 }
 
 fn load_png(path: &std::path::Path, max: u32) -> Option<ColorImage> {
@@ -606,7 +738,7 @@ impl App {
             .iter()
             .enumerate()
             .filter(|(_, it)| self.filter.matches(it))
-            .filter(|(_, it)| q.is_empty() || it.text().is_some_and(|t| t.to_lowercase().contains(&q)))
+            .filter(|(_, it)| q.is_empty() || it.search_text().to_lowercase().contains(&q))
             .map(|(i, _)| i)
             .collect();
         let items = &s.items;
@@ -615,6 +747,7 @@ impl App {
             Col::Content => self.shown.sort_by_cached_key(|&i| match &items[i].content {
                 Content::Text { text } => first_line(text).to_lowercase(),
                 Content::Image { .. } => "image".into(),
+                Content::Files { files } => files_label(files).to_lowercase(),
             }),
             Col::Type => self.shown.sort_by_key(|&i| kind_of(&items[i]).0),
             Col::Size => self.shown.sort_by_key(|&i| items[i].bytes),
@@ -897,6 +1030,11 @@ impl App {
                 self.set_filter(f);
             }
         }
+        let files_row = row(36.0);
+        let files_count = s.items.iter().filter(|i| i.files().is_some()).count().to_string();
+        if self.nav_row(ui, files_row, I_FOLDER, AMBER(), Filter::Files.name(), &files_count, !self.settings_page && self.filter == Filter::Files).clicked() {
+            self.set_filter(Filter::Files);
+        }
 
         sep(ui, row(18.0));
         let head = row(34.0);
@@ -1073,7 +1211,8 @@ impl App {
             };
             ui.painter().text(list_rect.center() - vec2(0.0, 40.0), Align2::CENTER_CENTER, msg, font(14.0), SUBTLE());
         } else {
-            let mut list_ui = ui.new_child(UiBuilder::new().max_rect(list_rect));
+            let off = self.rubber_list.update(ui, list_rect);
+            let mut list_ui = rubber_child(ui, list_rect, off);
             list_ui.spacing_mut().item_spacing.y = 0.0;
             let id = ("list", self.filter as u8, self.search.is_empty());
             let mut area = egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false]);
@@ -1088,6 +1227,7 @@ impl App {
                 }
             });
             self.scroll_offset = out.state.offset.y;
+            self.rubber_list.edges(&out);
         }
         if std::mem::take(&mut self.pending_delete) {
             self.delete_selected(s);
@@ -1166,6 +1306,10 @@ impl App {
                 icon(ui, icon_c, glyph, 17.0, color);
                 first_line(text)
             }
+            Content::Files { files } => {
+                icon(ui, icon_c, glyph, 17.0, color);
+                files_label(files)
+            }
         };
         let mut name_x = name_x;
         let mut name_w = (if date_x < type_x { date_x } else { type_x }) - name_x - 16.0;
@@ -1183,7 +1327,9 @@ impl App {
             text_fit(ui, pos2(date_x, rect.center().y), &fmt_time(it.time), font(13.0), SUBTLE(), type_x - date_x - 10.0);
         }
         ui.painter().text(pos2(type_x, rect.center().y), Align2::LEFT_CENTER, kind, font(13.0), SUBTLE());
-        text_right(ui, pos2(size_r, rect.center().y), &fmt_size(it.bytes), font(13.0), SUBTLE());
+        if it.files().is_none() {
+            text_right(ui, pos2(size_r, rect.center().y), &fmt_size(it.bytes), font(13.0), SUBTLE());
+        }
 
         label_info(&resp, WidgetType::Button, &format!("{kind}: {label}. Click to copy."));
         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -1217,6 +1363,12 @@ impl App {
                 open_file(s, id);
                 ui.close_menu();
             }
+            if let Some(files) = s.items[idx].files() {
+                if ui.button("Open original").clicked() {
+                    self.toast = open_original(files).map(|m| (m, 0.0));
+                    ui.close_menu();
+                }
+            }
             if !protected && ui.button("Delete").clicked() {
                 self.selected = HashSet::from([id]);
                 self.pending_delete = true;
@@ -1247,7 +1399,7 @@ impl App {
             bx -= 32.0;
             editor::icon_button(ui, r, glyph, tip).clicked()
         };
-        if btn(ui, editor::edit_icon(), "Edit") {
+        if it.files().is_none() && btn(ui, editor::edit_icon(), "Edit") {
             self.editor = editor::Editor::open(ui.ctx(), s, it.id);
         }
         if it.is_link() && btn(ui, editor::I_OPEN_LINK, "Open in browser") {
@@ -1268,8 +1420,16 @@ impl App {
                 win::open(p);
             }
         }
+        if let Some(files) = it.files() {
+            if btn(ui, I_OPEN_ORIGINAL, "Open original") {
+                self.toast = open_original(files).map(|m| (m, 0.0));
+            }
+        }
         if btn(ui, I_OPEN_FILE, "Open File") {
             open_file(s, it.id);
+        }
+        if let Some(files) = it.files().filter(|_| self.listing.as_ref().is_none_or(|l| l.hash != it.hash)) {
+            self.listing = Some(listing(it.hash, files));
         }
         y += 22.0;
         let meta = match &it.content {
@@ -1279,6 +1439,7 @@ impl App {
                 let what = what.map_or(String::new(), |w| format!("{w}  ·  "));
                 format!("{what}{} characters  ·  {}", text.chars().count(), fmt_time(it.time))
             }
+            Content::Files { .. } => format!("{}  ·  {}", self.listing.as_ref().map_or("", |l| &l.summary), fmt_time(it.time)),
         };
         text_fit(ui, pos2(area.left(), y), &meta, font(12.5), SUBTLE(), area.width());
         y += 18.0;
@@ -1323,14 +1484,44 @@ impl App {
             }
             Content::Text { text } => {
                 ui.painter().rect(body, 6, PAPER(), Stroke::new(1.0_f32, BORDER()), StrokeKind::Inside);
-                let mut inner = ui.new_child(UiBuilder::new().max_rect(body.shrink(10.0)));
-                egui::ScrollArea::vertical().id_salt(("preview", it.id)).auto_shrink([false, false]).show(&mut inner, |ui| {
+                let inner_rect = body.shrink(10.0);
+                let off = self.rubber_preview.update(ui, inner_rect);
+                let mut inner = rubber_child(ui, inner_rect, off);
+                let out = egui::ScrollArea::vertical().id_salt(("preview", it.id)).auto_shrink([false, false]).show(&mut inner, |ui| {
                     let shown: String = text.chars().take(20_000).collect();
                     let font_id = if lang.is_some() { FontId::monospace(12.5) } else { font(13.5) };
                     let mut job = editor::code_job(&shown, lang, font_id, &[]);
                     job.wrap.max_width = ui.available_width();
                     ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Wrap));
                 });
+                self.rubber_preview.edges(&out);
+            }
+            Content::Files { files } => {
+                ui.painter().rect(body, 6, PAPER(), Stroke::new(1.0_f32, BORDER()), StrokeKind::Inside);
+                let inner_rect = body.shrink(10.0);
+                let mut top = inner_rect.top();
+                if let [f] = files.as_slice() {
+                    text_fit(ui, pos2(inner_rect.left(), top + 8.0), &f.path, font(12.5), SUBTLE(), inner_rect.width());
+                    top += 26.0;
+                }
+                let list = Rect::from_min_max(pos2(inner_rect.left(), top), inner_rect.max);
+                let (entries, gone) = self.listing.as_ref().map_or((&[][..], false), |l| (l.entries.as_slice(), l.gone));
+                if entries.is_empty() {
+                    let msg = if gone { "This folder no longer exists" } else { "Empty folder" };
+                    ui.painter().text(list.center_top() + vec2(0.0, 30.0), Align2::CENTER_CENTER, msg, font(13.0), SUBTLE());
+                    return;
+                }
+                let off = self.rubber_preview.update(ui, list);
+                let mut inner = rubber_child(ui, list, off);
+                inner.spacing_mut().item_spacing.y = 0.0;
+                let out = egui::ScrollArea::vertical().id_salt(("preview", it.id)).auto_shrink([false, false]).show_rows(&mut inner, 26.0, entries.len(), |ui, range| {
+                    for (name, dir) in &entries[range] {
+                        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+                        icon(ui, pos2(r.left() + 9.0, r.center().y), if *dir { I_FOLDER } else { I_FILE }, 14.0, if *dir { AMBER() } else { SUBTLE() });
+                        text_fit(ui, pos2(r.left() + 26.0, r.center().y), name, font(13.0), TEXT(), r.width() - 30.0);
+                    }
+                });
+                self.rubber_preview.edges(&out);
             }
         }
     }
@@ -1381,9 +1572,10 @@ impl App {
         let bar = Rect::from_min_size(card.min + vec2(12.0, 10.0), vec2(card.width() - 24.0, 34.0));
         self.breadcrumb(ui, bar, "Settings");
         let body = Rect::from_min_max(pos2(card.left(), bar.bottom() + 14.0), card.max);
-        let mut ui = ui.new_child(UiBuilder::new().max_rect(body));
+        let off = self.rubber_settings.update(ui, body);
+        let mut ui = rubber_child(ui, body, off);
         ui.spacing_mut().item_spacing.y = 0.0;
-        egui::ScrollArea::vertical().id_salt("settings").auto_shrink([false, false]).show(&mut ui, |ui| {
+        let out = egui::ScrollArea::vertical().id_salt("settings").auto_shrink([false, false]).show(&mut ui, |ui| {
             let mut save = false;
             let mut set = s.settings.clone();
 
@@ -1575,6 +1767,7 @@ impl App {
                 self.refilter(s);
             }
         });
+        self.rubber_settings.edges(&out);
     }
 
     fn draw_toast(&mut self, ctx: &egui::Context) {
@@ -1625,6 +1818,32 @@ mod tests {
         assert_eq!(recorded_key(&key(Key::Num7, Modifiers::CTRL)).flatten().map(|s| s.vk), Some(b'7' as u16));
         assert_eq!(recorded_key(&key(Key::K, Modifiers::NONE)), None);
         assert_eq!(recorded_key(&key(Key::Escape, Modifiers::NONE)), Some(None));
+    }
+
+    #[test]
+    fn folder_listing_puts_folders_first() {
+        let dir = std::env::temp_dir().join(format!("rustclip-test-listing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("b-folder")).unwrap();
+        std::fs::write(dir.join("a.txt"), "x").unwrap();
+        let l = listing(1, &[FileRef { path: dir.to_string_lossy().to_string(), dir: true }]);
+        assert_eq!(l.entries, vec![("b-folder".to_string(), true), ("a.txt".to_string(), false)]);
+        assert_eq!(l.summary, "2 items");
+        assert!(!l.gone);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(listing(2, &[FileRef { path: dir.to_string_lossy().to_string(), dir: true }]).gone);
+    }
+
+    #[test]
+    fn rubber_band_stays_within_its_limit_and_eases_back() {
+        let mut off = 0.0;
+        for _ in 0..200 {
+            off = rubber_pull(off, -100.0);
+        }
+        assert!(off > 21.0 && off <= RUBBER_MAX);
+        assert!(rubber_pull(0.0, 40.0) < 0.0);
+        assert!(rubber_ease(0.0).abs() < 1e-3 && (rubber_ease(1.0) - 1.0).abs() < 1e-3);
+        assert!(rubber_ease(0.3) > 0.5);
     }
 
     #[test]
