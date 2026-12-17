@@ -27,7 +27,7 @@ More info, then Run anyway.
 | Click a row | copy it to the clipboard (the window stays open) |
 | Hover a row | see the full text or image in the preview pane |
 | Checkbox or Ctrl+click | select or unselect one item at a time, anywhere in the list |
-| Shift+click, or Shift+Up / Down | select every item between the last one you clicked and this one (Ctrl+Shift+click adds the range to what's already selected) |
+| Shift+click (on the row or its checkbox), or Shift+Up / Down | select every item between the last one you clicked and this one (Ctrl+Shift+click adds the range to what's already selected) |
 | Delete key, or "Delete (N)" | delete selected items |
 | Type right after opening, or Ctrl+F | search |
 | Up / Down, then Enter | pick an item with the keyboard (Space selects) |

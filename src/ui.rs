@@ -1353,11 +1353,16 @@ impl App {
         label_info(&resp, WidgetType::Button, &format!("{kind}: {label}. Click to copy."));
         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
 
+        let (held_ctrl, held_shift) = win::held_ctrl_shift();
+        let (ctrl, shift) = (mods.command || held_ctrl, mods.shift || held_shift);
         if cb.clicked() {
-            self.toggle_selected(id);
+            if shift {
+                self.select_range(s, pos, ctrl);
+            } else {
+                self.toggle_selected(id);
+            }
+            self.cursor = Some(pos);
         } else if resp.clicked() {
-            let (held_ctrl, held_shift) = win::held_ctrl_shift();
-            let (ctrl, shift) = (mods.command || held_ctrl, mods.shift || held_shift);
             if shift {
                 self.select_range(s, pos, ctrl);
             } else if ctrl {
