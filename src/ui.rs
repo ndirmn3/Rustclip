@@ -788,8 +788,17 @@ impl App {
         self.toast = Some((format!("{} {n} item{}", if on { "Protected" } else { "Unprotected" }, if n == 1 { "" } else { "s" }), 0.0));
     }
 
-    fn select_range(&mut self, s: &Store, to: usize) {
-        let from = self.anchor.and_then(|a| self.shown.iter().position(|&i| s.items[i].id == a)).unwrap_or(to);
+    fn select_range(&mut self, s: &Store, to: usize, add: bool) {
+        let from = match self.anchor.and_then(|a| self.shown.iter().position(|&i| s.items[i].id == a)) {
+            Some(from) => from,
+            None => {
+                self.anchor = Some(s.items[self.shown[to]].id);
+                to
+            }
+        };
+        if !add {
+            self.selected.clear();
+        }
         for &i in &self.shown[from.min(to)..=from.max(to)] {
             self.selected.insert(s.items[i].id);
         }
@@ -836,10 +845,12 @@ impl App {
             return;
         }
         let search_focused = ctx.memory(|m| m.has_focus(Id::new("search")));
-        let (ctrl_f, esc, down, up, enter, del, ctrl_a, space) = ctx.input_mut(|i| {
+        let (ctrl_f, esc, shift_down, shift_up, down, up, enter, del, ctrl_a, space) = ctx.input_mut(|i| {
             (
                 i.consume_key(Modifiers::COMMAND, Key::F),
                 i.consume_key(Modifiers::NONE, Key::Escape),
+                i.consume_key(Modifiers::SHIFT, Key::ArrowDown),
+                i.consume_key(Modifiers::SHIFT, Key::ArrowUp),
                 i.consume_key(Modifiers::NONE, Key::ArrowDown),
                 i.consume_key(Modifiers::NONE, Key::ArrowUp),
                 i.key_pressed(Key::Enter),
@@ -865,8 +876,13 @@ impl App {
         if self.settings_page || self.shown.is_empty() {
             return;
         }
+        let shift = shift_down || shift_up;
+        let (down, up) = (down || shift_down, up || shift_up);
         if down || up {
             let last = self.shown.len() - 1;
+            if shift && self.anchor.is_none() {
+                self.anchor = self.cursor.map(|c| s.items[self.shown[c]].id);
+            }
             let c = match (self.cursor, down) {
                 (None, _) => 0,
                 (Some(c), true) => (c + 1).min(last),
@@ -874,6 +890,9 @@ impl App {
             };
             self.cursor = Some(c);
             self.preview = Some(s.items[self.shown[c]].id);
+            if shift {
+                self.select_range(s, c, false);
+            }
             let y = c as f32 * ROW_H;
             if y < self.scroll_offset {
                 self.scroll_to = Some(y);
@@ -1338,11 +1357,12 @@ impl App {
             self.toggle_selected(id);
         } else if resp.clicked() {
             if mods.shift {
-                self.select_range(s, pos);
+                self.select_range(s, pos, mods.command);
             } else if mods.command {
                 self.toggle_selected(id);
             } else {
                 self.copy(ui.ctx(), id);
+                self.anchor = Some(id);
             }
             self.cursor = Some(pos);
         }
