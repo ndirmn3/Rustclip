@@ -156,22 +156,6 @@ The shortcut and Start with Windows use the installed copy in
 `%LOCALAPPDATA%\Programs\Rustclip`. A debug build from `cargo run` can run next to it, but it
 records the same clipboard, so quit the installed copy from the tray while testing.
 
-### Publishing a release
-
-On GitHub, open Releases and click Draft a new release, then:
-
-| From `releases\` | What to do |
-|---|---|
-| `Rustclip.exe` | upload it, always with this exact name: it's the main download, and what automatic updates download |
-| `Rustclip-v<version>-windows-x64.zip` | upload it: the same installer as a zip |
-| `notes.md` | don't upload it: copy its title and tag into the form, tick Set as a pre-release if its label says so, and paste the text below `---` into the description |
-| `install.cmd`, `install.ps1`, `uninstall.ps1` | don't upload them: they're already in the zip |
-
-GitHub adds "Source code" downloads to every release by itself.
-
-A normal (not pre-) release reaches everyone's computer within a day through automatic
-updates, so whoever controls the GitHub account controls what gets installed. Keep two-step
-sign-in on.
 
 ## How the code is organized
 
