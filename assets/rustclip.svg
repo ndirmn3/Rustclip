@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>Rustclip</title>
+  <rect width="256" height="256" rx="56" fill="#C2401F"/>
+  <rect x="88" y="36" width="128" height="152" rx="20" fill="#F4AE92"/>
+  <rect x="44" y="68" width="152" height="176" rx="32" fill="#C2401F"/>
+  <rect x="56" y="80" width="128" height="152" rx="20" fill="#FFFFFF"/>
+  <rect x="88" y="68" width="64" height="40" rx="12" fill="#4E1A0E"/>
+</svg>

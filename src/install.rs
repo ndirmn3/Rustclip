@@ -141,11 +141,14 @@ pub fn spawn_updater(store: Arc<Mutex<Store>>) {
         BUSY.store(false, SeqCst);
         let Some((tag, exe)) = exe else { continue };
         set_status(&format!("{tag} installs the next time you close Rustclip"));
-        while on() && (!win::is_hidden() || win::saving()) {
+        while on() && (!win::is_hidden() || win::saving() || busy()) {
             std::thread::sleep(Duration::from_secs(5));
         }
-        if on() && run_installer(&exe, true) {
-            win::quit();
+        if on() && !BUSY.swap(true, SeqCst) {
+            if run_installer(&exe, true) {
+                win::quit();
+            }
+            BUSY.store(false, SeqCst);
         }
     });
 }
@@ -182,9 +185,11 @@ fn download(tag: &str, url: &str) -> Option<PathBuf> {
     set_status(&format!("Downloading {tag}…"));
     let dir = std::env::temp_dir().join("Rustclip-install");
     let exe = dir.join("Rustclip.exe");
+    let part = dir.join("Rustclip.part");
     let ok = std::fs::create_dir_all(&dir).is_ok()
-        && curl(&["-o", &exe.to_string_lossy(), url]).is_some()
-        && std::fs::read(&exe).is_ok_and(|b| b.len() > 500_000 && b.starts_with(b"MZ"));
+        && curl(&["-o", &part.to_string_lossy(), url]).is_some()
+        && std::fs::read(&part).is_ok_and(|b| b.len() > 500_000 && b.starts_with(b"MZ"))
+        && std::fs::rename(&part, &exe).is_ok();
     if !ok {
         set_status("Download failed. Check your internet connection.");
         return None;

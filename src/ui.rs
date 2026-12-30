@@ -173,6 +173,7 @@ pub struct App {
     logo: TextureHandle,
     recording: bool,
     toast: Option<(String, f64)>,
+    dismissed_update: Option<String>,
     confirm_clear_until: f64,
     confirm_quit_until: f64,
     pending_delete: bool,
@@ -231,6 +232,7 @@ impl App {
             logo,
             recording: false,
             toast: None,
+            dismissed_update: None,
             confirm_clear_until: 0.0,
             confirm_quit_until: 0.0,
             pending_delete: false,
@@ -323,6 +325,7 @@ impl eframe::App for App {
         }
         self.qr_popup(ctx);
         self.draw_toast(ctx);
+        self.draw_update_toast(ctx);
     }
 }
 
@@ -1795,6 +1798,43 @@ impl App {
             }
         });
         self.rubber_settings.edges(&out);
+    }
+
+    fn draw_update_toast(&mut self, ctx: &egui::Context) {
+        let Some(tag) = crate::install::available() else { return };
+        if self.dismissed_update.as_ref() == Some(&tag) {
+            return;
+        }
+        let status = crate::install::status();
+        let busy = crate::install::busy();
+        let area = egui::Area::new(Id::new("update-toast"))
+            .anchor(Align2::LEFT_BOTTOM, vec2(8.0, -52.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(CARD())
+                    .stroke(Stroke::new(1.0_f32, BORDER()))
+                    .shadow(ui.visuals().popup_shadow)
+                    .corner_radius(8)
+                    .inner_margin(egui::Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(SIDEBAR_W - 42.0);
+                        let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+                        icon(ui, pos2(head.left() + 7.0, head.center().y), I_UPDATE, 14.0, ACCENT());
+                        ui.painter().text(pos2(head.left() + 22.0, head.center().y), Align2::LEFT_CENTER, "Update available", semibold(13.5), TEXT());
+                        let close = Rect::from_center_size(pos2(head.right() - 8.0, head.center().y), vec2(24.0, 24.0));
+                        if editor::icon_button(ui, close, I_QUIT, "Dismiss").clicked() {
+                            self.dismissed_update = Some(tag.clone());
+                        }
+                        ui.add_space(4.0);
+                        ui.add(egui::Label::new(egui::RichText::new(status).font(font(12.5)).color(SUBTLE())).wrap());
+                        ui.add_space(8.0);
+                        if editor::button_if(ui, &format!("Update to {tag}"), !busy) {
+                            crate::install::update_now();
+                        }
+                    });
+            });
+        ctx.move_to_top(area.response.layer_id);
     }
 
     fn draw_toast(&mut self, ctx: &egui::Context) {

@@ -11,8 +11,6 @@ Get the latest version from the [Releases](../../releases/latest) page (Windows 
   admin password: it goes in `%LOCALAPPDATA%\Programs\Rustclip`, gets Start menu and desktop
   shortcuts, and appears in Settings > Apps > Installed apps, where you can uninstall it.
   Uninstalling asks whether to also delete your saved history.
-- `Rustclip-v<version>-windows-x64.zip`: the same installer as a zip. Unzip it and
-  double-click `install.cmd`.
 
 Running Rustclip.exe again over an installed copy (for example a newer download) updates it.
 
@@ -112,7 +110,9 @@ other apps just open the file.
   Pre-releases are never installed automatically. Settings shows the last result, such as
   "You're up to date" or "Downloading…". Check for updates checks right away, even with
   automatic updates off. If there's a newer version, the button becomes Update to vX, which
-  installs it now and reopens Rustclip. A copy that isn't installed never updates itself.
+  installs it now and reopens Rustclip. While an update is waiting, a small card in the
+  bottom left corner offers the same button on every screen; close it to hide it until the next
+  version or restart. A copy that isn't installed never updates itself.
 - Reset to default puts every setting back after you confirm. Your clips are kept. It's
   unavailable while you have more clips than the default limit of 500.
 
@@ -145,7 +145,7 @@ Open a new PowerShell window in the repository folder:
 ```powershell
 cargo run                    # build a debug version and start it (shows a console with errors)
 cargo test                   # run the tests
-.\release.ps1                # test, build the fast version, zip it into ..\releases, and install it
+.\release.ps1                # test, build the fast version, put it in ..\releases, and install it
 ```
 
 `release.ps1` writes the release files to a `releases` folder next to the repository, outside
@@ -156,6 +156,21 @@ The shortcut and Start with Windows use the installed copy in
 `%LOCALAPPDATA%\Programs\Rustclip`. A debug build from `cargo run` can run next to it, but it
 records the same clipboard, so quit the installed copy from the tray while testing.
 
+### Publishing a release
+
+On GitHub, open Releases and click Draft a new release, then:
+
+| From `releases\` | What to do |
+|---|---|
+| `Rustclip.exe` | upload it, always with this exact name: it's the main download, and what automatic updates download |
+| `notes.md` | don't upload it: copy its title and tag into the form, tick Set as a pre-release if its label says so, and paste the text below `---` into the description |
+| `install.cmd`, `install.ps1`, `uninstall.ps1` | don't upload them: they're built into `Rustclip.exe` |
+
+GitHub adds "Source code" downloads to every release by itself.
+
+A normal (not pre-) release reaches everyone's computer within a day through automatic
+updates, so whoever controls the GitHub account controls what gets installed. Keep two-step
+sign-in on.
 
 ## How the code is organized
 
